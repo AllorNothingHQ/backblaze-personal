@@ -43,10 +43,10 @@ Unraid users then see "update ready" on their Docker tab.
 Secrets are typed at the prompt, never pasted into chat or a file:
 
 ```bash
-gh secret set DOCKERHUB_USERNAME --repo aon082910/backblaze-personal
-gh secret set DOCKERHUB_TOKEN    --repo aon082910/backblaze-personal   # a Docker Hub access token with read/write
-gh secret set NOTIFY_URL         --repo aon082910/backblaze-personal   # e.g. https://ntfy.sh/<long-random-topic>
-gh secret set NOTIFY_KIND        --repo aon082910/backblaze-personal   # ntfy (default), discord, slack, gotify, webhook
+gh secret set DOCKERHUB_USERNAME --repo AllorNothingHQ/backblaze-personal
+gh secret set DOCKERHUB_TOKEN    --repo AllorNothingHQ/backblaze-personal   # a Docker Hub access token with read/write
+gh secret set NOTIFY_URL         --repo AllorNothingHQ/backblaze-personal   # e.g. https://ntfy.sh/<long-random-topic>
+gh secret set NOTIFY_KIND        --repo AllorNothingHQ/backblaze-personal   # ntfy (default), discord, slack, gotify, webhook
 ```
 
 `NOTIFY_URL` is optional: without it you still get an issue (and GitHub's own email or mobile notification if you watch the

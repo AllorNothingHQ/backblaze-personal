@@ -10,7 +10,7 @@ What the fork adds:
 - **Update notices** when there's a newer image, Wine or Backblaze client.
 - **A ready-made Unraid template** with Unraid's defaults (user 99, group 100).
 
-Image: [allornothing/backblaze-personal](https://hub.docker.com/r/allornothing/backblaze-personal) · Source: [aon082910/backblaze-personal](https://github.com/aon082910/backblaze-personal)
+Image: [allornothing/backblaze-personal](https://hub.docker.com/r/allornothing/backblaze-personal) · Source: [AllorNothingHQ/backblaze-personal](https://github.com/AllorNothingHQ/backblaze-personal)
 
 ## Install
 
@@ -29,4 +29,4 @@ Open `http://<server>:5800` and sign in to your Backblaze account. Setting a web
 
 ## Help
 
-Setup and maintenance notes are in `docs/`. For anything else, [open an issue](https://github.com/aon082910/backblaze-personal/issues). The [upstream project](https://github.com/iamfoz/backblaze-64-personal-wine-container) documents everything this fork doesn't change.
+Setup and maintenance notes are in `docs/`. For anything else, [open an issue](https://github.com/AllorNothingHQ/backblaze-personal/issues). The [upstream project](https://github.com/iamfoz/backblaze-64-personal-wine-container) documents everything this fork doesn't change.

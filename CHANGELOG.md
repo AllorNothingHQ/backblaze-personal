@@ -36,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [10.2.2-aon.1] - 2026-10-11
 
-First release of the Unraid fork (aon082910/backblaze-personal), on top of upstream 10.2.2.
+First release of the Unraid fork (AllorNothingHQ/backblaze-personal), on top of upstream 10.2.2.
 
 ### Added
 
