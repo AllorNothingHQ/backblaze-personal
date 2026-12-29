@@ -43,7 +43,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-REPO = os.environ.get("GITHUB_REPOSITORY", "aon082910/backblaze-personal")
+REPO = os.environ.get("GITHUB_REPOSITORY", "AllorNothingHQ/backblaze-personal")
 UPSTREAM = os.environ.get("UPSTREAM_REPO", "iamfoz/backblaze-64-personal-wine-container")
 IMAGE = os.environ.get("IMAGE", "allornothing/backblaze-personal")
 DRY = os.environ.get("DRY_RUN") == "1"

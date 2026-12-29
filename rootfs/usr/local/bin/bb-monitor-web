@@ -55,7 +55,7 @@ APP_COPYRIGHT = "Copyright \u00a9 2026 Martyn Forryan"
 APP_LICENSE = "GNU Affero General Public License v3.0"
 # The source of this build, as the AGPL asks of a network service. It is a fork of
 # iamfoz/backblaze-64-personal-wine-container, credited below and in the README.
-APP_URL = "https://github.com/aon082910/backblaze-personal"
+APP_URL = "https://github.com/AllorNothingHQ/backblaze-personal"
 
 # Contributed work credited in the About tab: (forum handle, one-line description).
 # An empty list hides the Thanks section, so a missing handle never ships as

@@ -24,7 +24,7 @@ sys.dont_write_bytecode = True
 import bbcontainer as C
 
 OUT = os.path.join(ROOT, "templates", "backblaze-personal.xml")
-SITE = "https://github.com/aon082910/backblaze-personal"
+SITE = "https://github.com/AllorNothingHQ/backblaze-personal"
 RAW = "https://raw.githubusercontent.com/aon082910/AoN-Unraid-Apps/main/Backblaze-Personal"
 
 OVERVIEW = """\
