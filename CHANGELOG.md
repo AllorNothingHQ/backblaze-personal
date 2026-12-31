@@ -6,6 +6,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Merges upstream up to `06f2cad` (2026-12-25, 58 commits). Among the additions: read-only drives, a pause until a chosen
+  time, skipping one quiet-hours window, uploads for each of the last seven days, a warning when nothing has been uploaded
+  for three hours, running Backblaze's installer again from the web page, a preview of a settings import, and the
+  `WINE_SKIP_ANON_STATFS` switch. The full list is in the upstream entry below.
+
+### Changed
+
+- The images move to `jlesage/baseimage-gui` v4.15.4 (from v4.15.2).
+- The Unraid template and `docs/UNRAID.md` explain read-only drives, and give `/drive_y/` as the last drive: Wine uses `Z:`
+  itself.
+- A manual run of the publish workflow on a branch other than `main` builds and tests, but publishes nothing.
+
+### Security
+
+- Notifications no longer follow redirects, which could send their tokens to another server. Settings files are checked as
+  a whole before an import, and diagnostic bundles leave out more names and secrets.
+
 ## [10.2.2-aon.3] - 2026-12-21
 
 ### Added
@@ -77,6 +96,21 @@ the additions below. The `:beta` tag is mutable, so each published build has a s
 
 ### Added
 
+- Drives can be mounted read-only, so that nothing in the container can change or delete the files
+  it backs up. Backblaze writes only to the `.bzvol` folder at the top of a drive, so that folder is
+  mounted again on top, read-write; the README has the two mounts under "Read-only drives". On a new
+  drive Docker creates the folder as root, and the client then refused the drive. The container now
+  gives an empty `.bzvol` that belongs to root to the user the client runs as. `bb-doctor` and the
+  start-up log say which drives are read-only, and name one the client can't write to, whether from
+  a read-only mount or the wrong owner. `bb-doctor` used to say only that the client had not taken
+  ownership of it. It also warns when file systems inside a read-only drive, such as ZFS datasets,
+  are still writable, as Docker before 25 leaves them (issue #18).
+- `wine-anon-device-removable.patch` and its switch, `WINE_SKIP_ANON_STATFS` (Performance):
+  wineserver no longer calls `fstatfs()` to look for a CD on anonymous devices (FUSE, ZFS, NFS,
+  tmpfs, overlayfs), since a CD needs a block device. One case changes: a disc shared into a virtual
+  machine over 9p no longer counts as removable. On Unraid user shares with a ZFS cache pool, shfs
+  answers each `fstatfs()` by running `zfs get`; on a live scan the switch cut the host's `zfs`
+  processes from about 112 to 24 a second.
 - `wine-heap-lfh-reuse.patch` and its switch, `WINE_HEAP_LFH_REUSE` (Fix): Wine's heap now reuses
   block groups as soon as a block in them is freed, sizes small blocks as Windows does and returns
   large free regions to the system. On a 15.4-million-file backup `bztransmit` went from 27 GB to
@@ -221,9 +255,236 @@ the additions below. The `:beta` tag is mutable, so each published build has a s
   version now running and the one before. The container's updater installs Backblaze's newest
   client at every start, so this is the event to line up with a backup that has started
   misbehaving. On by default like the other events. The Settings tab turns it off.
+- The quiet hours panel shows the container's time and zone, and every quiet hours time on the
+  Settings and Status tabs is now in that zone. They were shown in the browser's zone, although the
+  windows run on the container's clock. A line says so when the two differ.
+- You can pause the backup once, for 1 or 4 hours, until 07:00 or until a time you choose, from the
+  Settings and Status tabs. It works with quiet hours off, lasts longer than the client's own two
+  hours, survives a restart, and ends if you start the backup yourself. The Monitor tab and the
+  console monitor now give the time a pause really ends, for quiet hours too.
+- You can skip the next quiet hours window, or the rest of the one that is open. **Undo** takes back
+  a skip or a pause.
+- Until somebody signs in to Backblaze, the Monitor and Status tabs now say whether the client is
+  still being downloaded, its installer is waiting on the desktop, or the installer was closed.
+  `bb-health` and the console monitor say that the sign-in is still to come. Quiet hours wait for
+  the sign-in.
+- `/api/v1/status` has a new `setup` object that says whether the client is signed in and how far
+  its installation is. `state` has not changed.
+- If Backblaze's installer was closed before you signed in, **Run the installer again** on the
+  Monitor, Status or Tools tab brings it back without a restart of the container. It does nothing to
+  a client that is signed in. While the first download waits to be tried again, **Try the download
+  now** starts it straight away.
+- The Status and Monitor tabs and `bb-monitor` show how much was uploaded today and yesterday, with
+  a daily average. The Status tab lists the last seven days. The figure is what was sent to
+  Backblaze, counted from the client's transmit logs. A day with no reading says so. The API has it
+  as `uploaded`, and the metrics have the bytes uploaded today.
+- A warning when uploads stop: if files are waiting and nothing has been uploaded for three hours,
+  the pages and `bb-monitor` say so. There is no warning while the backup is paused, scanning, up to
+  date or on a schedule other than continuous. The matching notification is off until you turn it on
+  under **Settings > Warnings and events**. The Status and Monitor tabs also show how long ago the
+  last upload was.
+- Importing a settings file now starts with **Check this file**, which lists what would change in
+  each section and writes nothing. Clear the box beside a section to leave it as it is. `bb-settings
+  preview` does the same in a terminal. An import with no sections chosen is refused. It used to
+  import everything.
+- Creating an API key now shows ready-made blocks for curl, Home Assistant and Prometheus beside it,
+  with your address and the key filled in. They are made in the browser and go when you leave the
+  page. The [API reference](docs/api-v1.md) has the same three.
 
 ### Fixed
 
+- When a pause, a client setting or a notification test fails, the page now gives the reason. nginx
+  replaced the Monitor's own error answers with an error page of its own, so the reason was lost and
+  a failed notification test stayed on "sending a test..." for good.
+- Pausing or starting a backup and saving a client setting are no longer reported as failed while
+  they are still running. nginx gave up after 30 seconds, but starting Wine can take longer, and the
+  change then went through after the page or the API had said it had not.
+- With the web login on (`WEB_AUTHENTICATION=1`), opening a page under `/monitor/` without a session
+  now goes to the login page and returns afterwards. It showed a bare "401 Authorization Required"
+  page, so a bookmark to the monitor gave no way to sign in.
+- The API's event stream, `GET /api/v1/events`, now delivers events as they happen. nginx held the
+  whole response back, so a consumer on port 5800 received nothing, not even the fifteen-second
+  keep-alive. Revoking the key, its expiry or switching the API off now ends a stream that is
+  already open.
+- A client that is installed but not signed in no longer makes the container unhealthy. `bb-health`
+  said `DOWN` because Backblaze's service was not running, which it can't do before the first
+  sign-in, and the container logged a failed start every five minutes. `bb-doctor` now says once
+  that the client is not signed in. It used to report an unknown licence and a safety freeze that
+  did not exist.
+- `bb-doctor` no longer hangs when Wine does. It asked the client for its settings with no time
+  limit, so a stuck Wine stopped the report before the storage, memory and backup checks. It now
+  gives up after 45 seconds, says so and carries on.
+- A first start that can't download Backblaze keeps trying, at most five minutes apart, and the
+  start-up log says why each try failed, including a `BACKBLAZE_VERSION` that doesn't exist. One
+  failed download used to leave an empty desktop until the container was restarted. A download that
+  stalls is now given up after a minute; it used to hold up start-up for good.
+- `MOUNTPOINTS_AS_DIRS` accepts `on` and `off`, and ignores and logs a value that is neither one of
+  its words nor drive letters, such as `d,e` or `de`. `on` used to mean drives N: and O:, and `off`
+  F: and O:. A folder mounted at `/drive_z` is now logged as not mapped, because Wine uses Z:
+  itself, and the README no longer offers that letter.
+- The Automatic recovery switch on the Settings tab now works in both directions without a restart.
+  A watchdog switched off there stayed off until the container restarted, even when it was switched
+  on again, and going back to following `ENABLE_WATCHDOG=false` left it running.
+- A safety freeze no longer delays the watchdog. It started the 30-minute wait between repairs, so a
+  stuck backup during a freeze waited that long. `FROZEN` is now listed with the other health
+  states. The watchdog also no longer stops at the first fault when `COOLDOWN_MIN` or `STALL_MIN` is
+  written with a leading zero, such as `08`.
+- Running `bb-report` or `bb-apikey` with `docker exec` no longer stops the web page from working.
+  Those commands run as root and left files in `/config` that only root could open. After that the
+  Tools tab could not make a bundle, and settings, API keys and notifications could not be saved
+  until a restart.
+- If one of those files does belong to the wrong user, the page and the command line now say which
+  file it is and give the command that fixes it. The page used to lose its connection with no
+  message, and the commands printed a Python traceback.
+- `bb-report` bundles no longer give away names and secrets they used to miss: a second path on a
+  line, the names of ZFS datasets, network shares and volumes, the machine's name, IPv6 addresses,
+  and tokens or passwords in JSON, XML or under longer names such as `auth_token`. Paths to Windows'
+  own folders and Backblaze's are now readable, as they say nothing about you and most of the
+  client's errors name one. The bundle also finds the start-up log when `STARTUP_LOGFILE` has moved
+  it.
+- A settings file exported without a passphrase no longer includes the body of a custom
+  notification, where some services take their key. The monitor has also stopped writing the full
+  path of every large file to a log in `/tmp` that grew without limit.
+- Importing a settings file that has a mistake in it now changes nothing. Some sections were only
+  checked as they were written, so a bad quiet-hours or bb-doctor value stopped the import after API
+  keys and notifications had been replaced, while the page said "Nothing was changed". If a write
+  fails partway, such as on a full disk, the page and `bb-settings` say what was already applied.
+- Importing client settings is much faster. It writes only the settings that differ and reads them
+  back once; a full import used to start Wine 48 times. A request whose JSON has the wrong shape is
+  also answered with an error now, where the connection used to be dropped.
+- Quiet hours and the automatic recovery switch on the Settings tab keep your changes until you save
+  them. The page read both again every 30 seconds and put the stored values back, so a window you
+  had just added or a switch you had just changed was lost if you did not save in time.
+- A notification endpoint that answers with a redirect now shows as failed, and the Settings tab and
+  the container log name the address it pointed to, so you can correct the URL. The redirect used to
+  be followed without the message: the endpoint read as delivered, nothing arrived, and the token
+  went to the new address, even one the container refuses to send to.
+- A stored notification token stays with its host. If you change an endpoint's address to another
+  host or port, or from https to http, you have to enter the token again, and a new box on the
+  Settings tab clears one. The old token used to go to the new address, and the only way to remove
+  one was to delete the endpoint.
+- Notifications no longer report things that did not happen. Restarting the container during a stall
+  sent "Backup stalled cleared" and then the stall again, and a container that took over an older
+  backup announced its first backup and every milestone as new. The skipped-files message also said
+  that no files were skipped while some still were, and now gives the number.
+- The notification for passes losing the four-hour lock is now sent, where before it never was, and
+  the one for a scan stopped at a directory says what is wrong instead of just "scanstop". Quiet
+  hours that start in the hour skipped when the clocks go forward now run that night.
+- The estimated finish date holds steady when the backup is on schedule, and goes when uploading
+  stops. The trend compared the time left with yesterday's, so a backup on schedule read "1d better"
+  every day and one that stood still read as steady. The estimate also kept using the last ten
+  transfers however old they were; after an hour with nothing uploaded it now reads "not yet". For
+  the first seconds after the monitor opened it was up to six times too long.
+- Files that share a name are told apart in Recently Completed, the chunk strip and the timeline. A
+  second `disk.img` from another folder was not listed or counted towards the estimate, and showed
+  the first one's chunks. The timeline also counted some files Backblaze already held as uploaded,
+  the lost-lock warning went away at each new day's log, and a full `/config` could wipe the
+  progress history.
+- The Copy button for a new API key says Copied only when the key was copied, and otherwise shows
+  the key to copy by hand. Over plain http, where browsers offer no clipboard, it said Copied
+  without copying anything, and the key is shown only once. A dismissed warning also stays gone; it
+  used to come back on the Status tab for up to 15 seconds.
+- The web pages fit a phone's screen, name their language, label the client settings' boxes and let
+  the keyboard scroll the 24-hour list. The Monitor used to scroll sideways on a phone. A slow
+  upload no longer reads `~0 Mbit/s`, a scan takes its warning colour, quiet hours that are switched
+  off say so, and the status summary names the build while the monitor is starting. A request to the
+  API that carried a body it did not need no longer spoils the next one on the same connection.
+- The HTTP API's `?fields=` works when the comma is percent-encoded, as most HTTP libraries send it;
+  the reply used to hold only `schema` and `ok`. `/api/v1/metrics` has a `bb64_health_warning` gauge
+  for a scan stopped at a directory, which no alert could see before, and names each metric once, as
+  strict Prometheus parsers require. While at least one key is active, a web page on an allowed
+  origin can tell a refused key, or an API that is switched off, from a network error.
+- The API guide and `openapi.json` describe what the server sends: `skipped_files` is an object and
+  not a number, several fields and error codes were missing, and some types were wrong. `bb-apikey`
+  says when the API is switched off, as a new key does not work until it is on again.
+  `WATCHDOG_INTERVAL=0` now means the default of 300 seconds; it made the watchdog check without a
+  pause.
+- The Unraid template sets **Backblaze Version** to 10.0.1.1069. It was empty, which Unraid passes
+  on as an empty variable, so the stable image lost its pin and installed a client that can't finish
+  a backup. An existing installation keeps its saved empty value: enter 10.0.1.1069 there yourself.
+  On `latest-patched` and `beta`, remove the variable to follow Backblaze's newest client.
+- `bb-version` says when the client is held at one version, and by what. It used to say that a
+  restart would install a newer client, which a pinned container never does.
+- `bb-doctor` no longer gives advice for faults that aren't there: a folder whose permissions have
+  been fixed, a share that is readable through a group in `SUP_GROUP_IDS`, "no swap" on a 16 GB host
+  or one with under 1 GB of swap, and pinning the client on `latest-patched`, whose Wine already has
+  that fix. It also sees a read-only drive whose path has a space in it as read-only.
+- `bb-doctor --fix` says it has released leaked open files only when Backblaze's service is running
+  again and the number of open files has fallen; it used to say so whatever happened. Repairing a
+  drive's identity file now counts as a repair and shows on the Status tab, where it was listed as
+  "ok" and never recorded.
+- The test suites can no longer change a real installation. Run inside a container,
+  `tests/test-doctor.sh` rewrote the identity file on the user's drives, and
+  `tests/test-switches.sh` blanked the record of the Wine version in use. When no temporary folder
+  could be made, the shell suites carried on with paths starting at `/`. They now keep to their own
+  folder, and stop if they can't make one.
+- Running the image build by hand on a branch other than `main` builds and tests it without
+  publishing. It used to replace `beta`, `ubuntu24` and `ubuntu26` with that branch.
+- Published images carry the current Ubuntu and WineHQ packages. The weekly and release builds used
+  to take them from a cache, so an image could be rebuilt every Monday with months-old packages.
+- Restarting the container before signing in to Backblaze brings the installer back. The program
+  files are put in place before the sign-in window opens, and the next start took them to mean that
+  Backblaze was installed: it opened a control panel without an account, and so did every start
+  after it. This affected images that do not pin a client version, `:beta` among them. A start that
+  finds neither an account nor a client version file now runs the installer again, with automatic
+  updates off as well, so a folder that is already stuck recovers. A client that is signed in is
+  started as before.
+- The installer's first screen is no longer blank. Wine wiped most of it just after it was drawn,
+  and again after a change of language, which left an email box on white, without the labels, the
+  language menu or the Next button. The installer now runs through a small program,
+  `installer-redraw.exe`, that has it draw its window again when its controls have moved. It is
+  compiled from `build/installer-redraw.c` as each image is built.
+- The Monitor's finish date is no longer too late when several files upload at once. It rests on the
+  speed of the last ten uploads, and their times were added up as if they had run one after
+  another: six small files sent side by side made it six times too long. A large file sent across
+  midnight UTC counted as a whole day's work, and one that waited out a pause was charged for the
+  wait. Each upload now counts for its share of the time spent uploading. For a day or two after
+  this update the Monitor can show the date as days better. That is the correction, not the
+  connection.
+- `bb-doctor` no longer warns that two of the control panel's images are missing when none are. It
+  worked their names out from the files on disk, which gave two that the client never asks for and
+  left out 11 that it does. It now takes the names from the client's programs, as the container
+  does at each start, and `--fix` makes the same files.
+- The Tools tab says what `bb-doctor --fix` can change. It promised to repair the reported Windows
+  version, which only a restart does, and the question before a repair left out that it can change
+  Backblaze's identity file on a drive, start the service again or stop a stuck upload.
+- The "Copy status summary" button on the Status tab works when files have been skipped. The count
+  of skipped files was written over it.
+- Password boxes on the Settings tab follow the theme. They were white on the dark ones.
+- The clock in each quiet hours time box can be seen. The browser drew it in black, and every theme
+  is dark. The up and down arrows in number boxes no longer sit on a white block either.
+- `bb-doctor` no longer suggests restoring an older copy of `/config` when a newer Wine has updated
+  the folder. If a backup has run since the copy was made, going back to it can make Backblaze
+  freeze the backup. The README and `docs/settings.md` now warn about that, and about running two
+  containers from copies of one folder.
+- Quiet hours remembers its pause when the container restarts. The monitor kept it in memory
+  only, so after a restart inside a window, an image update for example, nothing started the
+  backup again when the window ended, and it stayed paused until the client's own deadline, up to
+  about two hours later. A restart also paused a backup that had been started by hand inside the
+  window. The monitor now keeps both on disk. A pause that quiet hours did not set is still left
+  alone: the client records a deadline with each pause, and that tells them apart.
+- Quiet hours makes sure its pause is over. When a window ended, or quiet hours was turned off,
+  it asked the client once to start the backup again, and if that failed the backup stayed paused
+  until the client's deadline. It now asks again every five minutes while that pause is in force.
+- Quiet hours leaves the client's own pauses to the client. When the client paused itself inside a
+  window, for want of a network for example, and then carried on, quiet hours took that for a
+  person starting the backup and did not pause again until the next window.
+- A container started inside a quiet hours window keeps the Wine switches chosen on the Settings
+  tab. The monitor sent the pause at once, before startapp.sh had started Wine, so wineserver
+  started with the container's variables and kept them until the next restart, while the Settings
+  tab showed the choice as applied. Quiet hours now waits for the client, as reading its settings
+  already did, and the pause goes out a few seconds after it is up. A window that ends while the
+  client is not running is resumed once it is back. The check for the client also no longer takes
+  startapp.sh's copy and search of the program files, which come just before the launch, for the
+  client itself.
+- A Wine switch's container variable is read the same way at start-up as on the Settings tab. Set
+  to `True` or `ON`, or with a space beside the value, a switch showed as on in the Settings tab
+  while the container started with it off. For `WINE_SERVICE_TOKEN` that also pinned the client to
+  10.0.1.1069 when `BACKBLAZE_VERSION` was empty. Letter case and spaces around the value no longer
+  matter.
+- A Wine release candidate counts as older than its release. The container ranked 12.0 below
+  12.0-rc3, so moving from the candidate to the release would have been reported, in the log and
+  by bb-doctor, as going back to an older Wine.
 - The part bars in the compact multi-part view stay within their row. Each part had a cell of
   at least 2px, so a 6,835-part file drew a bar several screens wide and pushed the page
   sideways. When a file has more parts than the bar has room for, each cell now stands for a
@@ -358,6 +619,19 @@ the additions below. The `:beta` tag is mutable, so each published build has a s
 
 ### Changed
 
+- The README is rewritten for the container as it is today, with new screenshots. Every variable, port
+  and certificate is now listed in `docs/settings.md`, and known problems, the health states and what
+  bb-report collects are in `docs/troubleshooting.md`. Advice that no longer applied is gone, such as
+  mapping drives by hand and setting up SSVNC.
+- Every image moves from `v4.14.0` to `v4.15.4` of the jlesage GUI base. It brings nginx 1.30.9 and
+  Ubuntu's security updates, quicker screen updates in the web interface, and fixes for the web
+  interface failing when the browser window is resized and for some applications showing a grey
+  window at start-up. The Wine builder stages move to the Ubuntu 24.04 image of 20 December and the
+  26.04 image of 3 December.
+- The beta moves from Wine 11.22 to 11.23, the last development release before 12.0. The service
+  token patch and its switch were regenerated: 11.23 makes the user the owner in the default token
+  instead of Domain Users, which rewrote a line next to the patch. The patch does the same as
+  before, and the other eight apply unchanged.
 - The beta moves from Wine 11.19 to 11.22. Six of the seven patches apply unchanged. The
   service token patch and its switch were regenerated, because 11.22 passes a token's owner
   and primary group to `create_token()` directly instead of as an index into its groups;

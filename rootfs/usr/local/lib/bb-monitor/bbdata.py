@@ -17,8 +17,10 @@ Imported by path rather than installed as a package, since both callers live in
     sys.path.insert(0, "/usr/local/lib/bb-monitor")
     import bbdata
 """
-import calendar, html, ipaddress, json, os, re, socket, struct, time
+import calendar, html, ipaddress, itertools, json, os, re, socket, struct, time, zlib
 from collections import deque
+
+import bbconfig, bbquiet
 
 # ---- config (identical to bb-monitor) ------------------------------------
 BZ = "/config/wine/dosdevices/c:/ProgramData/Backblaze/bzdata"
@@ -34,7 +36,6 @@ MEMINFO = "/proc/meminfo"
 CG2 = "/sys/fs/cgroup"
 CG1 = "/sys/fs/cgroup/memory"
 INT = 2.0
-MPLOG = "/tmp/bb_multipart_bzdone.log"
 
 # Files the client keeps its state in. Everything here was found by surveying
 # a live bzdata tree. See scratch/bzdata-survey-findings.md for what each holds.
@@ -49,12 +50,68 @@ RPTS = BZ + "/bzreports"
 RPTLOG = BZ + "/bzlogs/bzreports_lastfilestransmitted"
 BZINFO = BZ + "/bzinfo.xml"
 
+
+def signed_in():
+    """Whether an account was ever signed in, as install_unfinished in
+    startapp.sh decides it: either file is enough."""
+    return os.path.exists(BZINFO) or os.path.exists(RPTS + "/bzserv_version.txt")
+
+
+# ---- before the first sign-in ---------------------------------------------
+# Left by startapp.sh when it launches the client, and taken away while it
+# downloads or installs. The client's program file cannot say which it is: it is
+# on the disk from the first try on, also while a later start downloads again.
+CLIENT_LAUNCHED = "/tmp/.bb-client-launched"
+
+# One line for the terminal monitor. The web pages have room to say more.
+SETUP_LINES = {
+    "installing": "Not signed in yet: Backblaze is being downloaded and installed",
+    "sign_in": "Not signed in yet: the installer is waiting on the Desktop tab",
+    "closed": "Not signed in yet: the installer was closed before the sign-in",
+}
+
+
+def _program_running(name):
+    """Whether a process is this program. Only the first word of its command line
+    counts, a Unix path or a Windows one: startapp.sh runs others that have the
+    name among their arguments."""
+    try:
+        pids = [p for p in os.listdir(PROC) if p.isdigit()]
+    except OSError:
+        return False
+    for p in pids:
+        try:
+            with open(os.path.join(PROC, p, "cmdline"), "rb") as fh:
+                program = fh.read().split(b"\0", 1)[0]
+        except OSError:
+            continue
+        if re.split(rb"[/\\]", program)[-1] == name:
+            return True
+    return False
+
+
+def setup_state():
+    """How far the first sign-in has got. {"signed_in": bool, "stage": s}, where s
+    is "signed_in", "installing" (being downloaded or tried again), "sign_in" (the
+    installer is open and asks for the account) or "closed" (it was closed first).
+    """
+    if signed_in():
+        stage = "signed_in"
+    elif _program_running(b"bzdoinstall.exe"):
+        stage = "sign_in"
+    elif os.path.exists(CLIENT_LAUNCHED):
+        stage = "closed"
+    else:
+        stage = "installing"
+    return {"signed_in": stage == "signed_in", "stage": stage}
+
+
 # The "seen" maps below are keyed by file path or file name and were only ever
 # added to. A first backup walks millions of files, so on a container the notes
 # describe as memory-tight that is a monitor process that grows all week. Each is
 # bounded to its most recently touched entries, oldest dropped first. Anything
 # still in flight is touched on every poll, so it is never the one dropped.
-_SEEN_MAX = 400           # per-file entries kept in _part_seen and _logged
+_SEEN_MAX = 400           # per-file entries kept in _part_seen
 _CHUNK_FILES_MAX = 50     # files kept in _chunk_seen, each a whole chunk map
 
 
@@ -73,20 +130,41 @@ def _touch(d, key, value, limit=_SEEN_MAX):
     return value
 
 
-_logged = {}                # file name -> True, an ordered set for the one-off log line
 _inflight = {}
 # Pushes that ended but whose completion line had not landed by the poll that
-# found them gone, kept for a few more polls: (name, size, part, thread, seen, tries)
+# found them gone, kept for a few more polls:
+# (path, size, part, thread, seen, uploads running, tries)
 _pending = []
 PENDING_POLLS = 5
 _recent = []
+_recent_id = itertools.count(1)   # numbers the rows, since a name and a time can repeat
+# How long after a multi-part file's last push another one for the same path
+# still belongs to it: see gather().
+TRAILING_PUSH = 600
 _last_named = [None]        # last whole file the client named
 _sess = 0
 _rate_ema = 0.0
+_rate_polls = 0             # readings in _rate_ema so far: see gather()
 # Throughput history for the ETA: (bytes, seconds) per completed transfer,
 # meaning a whole file, or a whole multi-part file once all its parts are in. Weighting by bytes/duration over the last several completions
 # is far steadier than the live 2s network-counter sample.
+#
+# The seconds are the transfer's share of the uploading: while six uploads run,
+# each has a sixth of every second. Counted at their full length, six files sent
+# side by side in one minute came to six minutes, and the ETA to six times the
+# truth.
 _completed_hist = deque(maxlen=10)
+# When the uploading behind those transfers was last seen to go on, and how long
+# after that an estimate still counts. An hour is longer than the gaps of a
+# working backup (a scan between passes, a restart, a short pause), and too short
+# to move a date that is only given to the day.
+_last_moved = 0.0
+ETA_STALE = 3600
+# A multi-part file's share so far, by path, added up from poll to poll. The log
+# has only the time each part ended, and between two parts a file can wait
+# through hours of quiet, which are not time spent uploading.
+_upload_secs = {}
+_polled = 0.0               # when gather() last ran
 
 # ---- round-trip time to the storage pod ----------------------------------
 # Read from the kernel, not measured by us. Every established TCP connection
@@ -378,39 +456,59 @@ def measured_perf():
 # its index, its byte offset, its size and its SHA-1. That SHA-1 is also field 8 of
 # the bz_done line carried in each thread's instruction, so a transfer in flight can
 # be matched to the exact chunk it is carrying.
-_chunk_cache = {"file": None, "map": {}, "total": 0}
-_chunk_seen = {}          # file name -> {index: "sent"|"inflight"}
+_chunk_cache = {"file": None, "key": None, "read": {}, "map": {}, "total": 0}
+_chunk_seen = {}          # file path -> {index: "sent"|"inflight"}
 
 
-def _chunk_seen_for(name):
+def _chunk_seen_for(path):
     """The chunk map for one file, created if new and kept as the newest entry
     so the bound on _chunk_seen drops files nobody is uploading any more."""
-    return _touch(_chunk_seen, name, _chunk_seen.get(name) or {}, _CHUNK_FILES_MAX)
+    return _touch(_chunk_seen, path, _chunk_seen.get(path) or {}, _CHUNK_FILES_MAX)
 
 
 def _chunk_map():
-    """{sha1: (index, offset, size)} plus the file it belongs to."""
+    """The Windows path of the file, {sha1: (index, offset, size)} and the chunk
+    count.
+
+    Read again when the descriptors change. They are separate files, so a map kept
+    from the first sight of the name could hold only those written by then, and
+    two files can share a name. A large file has thousands of
+    descriptors and /config can be a slow share, so only the first and the last
+    are looked at for a rewrite, and one already read is not read again.
+    """
     cur = read(LFDIR + "/currentlargefile.xml")
     m = re.search(r'bzfname="([^"]*)"', cur)
-    name = unesc(m.group(1)).split("\\")[-1] if m else None
-    if not name:
+    path = unesc(m.group(1)) if m else None
+    if not path:
         return None, {}, 0
-    if _chunk_cache["file"] == name:
-        return name, _chunk_cache["map"], _chunk_cache["total"]
-    out = {}
     try:
-        names = [f for f in os.listdir(LFDIR) if f.startswith("onechunk_seq")]
+        names = sorted(f for f in os.listdir(LFDIR) if f.startswith("onechunk_seq"))
     except OSError:
         names = []
+    stamps = [_mtime(os.path.join(LFDIR, f)) for f in names[:1] + names[-1:]]
+    key = (len(names), stamps)
+    same = _chunk_cache["file"] == path
+    if same and _chunk_cache["key"] == key:
+        return path, _chunk_cache["map"], _chunk_cache["total"]
+    # The same file with the same first descriptor is one still being described.
+    old = _chunk_cache["key"]
+    grown = same and old[0] and old[0] < len(names) and old[1][0] == stamps[0]
+    done = _chunk_cache["read"] if grown else {}
     for f in names:
+        if f in done:
+            continue
         c = read(os.path.join(LFDIR, f))
         mm = re.search(r'chunkSeqNum="(\w+)"[^>]*?startByteOffsetInOrigFile="(\d+)"'
                        r'[^>]*?numBytesInMyChunk="(\d+)"[^>]*?sha1ofMyChunkInOrigFile="(\w+)"', c)
         if mm:
-            out[mm.group(4)] = (int(mm.group(1), 16), int(mm.group(2)), int(mm.group(3)))
-    _chunk_cache.update({"file": name, "map": out, "total": len(out)})
-    _chunk_seen.pop(name, None)
-    return name, out, len(out)
+            done[f] = (mm.group(4), (int(mm.group(1), 16), int(mm.group(2)), int(mm.group(3))))
+    out = dict(done.values())
+    # What was seen of the file's chunks stands while they are the same chunks.
+    # Another file, or this one sent again after a change, starts afresh.
+    if not same or not _chunk_cache["map"].keys() <= out.keys():
+        _chunk_seen.pop(path, None)
+    _chunk_cache.update({"file": path, "key": key, "read": done, "map": out, "total": len(out)})
+    return path, out, len(out)
 
 
 _SCANFAIL = re.compile(r"FindFirstFile_C failed, dirPat=(.*?)\\\*, GetLastError=(\d+)")
@@ -452,8 +550,11 @@ def scan_stops(text=None, exists=None):
     return [(w, c) for w, c in seen.items() if exists(w)]
 
 
-def health(data=None):
+def health(data=None, waiting=None):
     """Conditions to warn about, from the client's records.
+
+    `waiting` is given the kinds already found and returns when the wait for an
+    upload began, once that wait is worth a warning. See no_upload_since().
 
     A safety freeze stops backups entirely, an unclean file check means the
     client thinks something is wrong, and a backup that has not completed within
@@ -491,6 +592,11 @@ def health(data=None):
     if lost:
         out.append(("lostlock", "The client lost its four-hour lock %d times since a pass last got "
                                 "past that point, so no backup pass completes" % lost))
+    since = waiting({k for k, _ in out}) if waiting else None
+    if since:
+        hours = int((time.time() - since) // 3600)
+        out.append(("noupload", "Nothing has been uploaded in the last %s, and files are still waiting"
+                                % ("%d hours" % hours if hours < 48 else "%d days" % (hours // 24))))
     return out
 
 
@@ -608,8 +714,14 @@ def lost_lock(text=None):
     that point, or 0 below LOST_LOCK_MIN. A pass that loses the lock aborts
     before it records its bz_done file. One that records it has cleared the
     step every loss happens at, so losses earlier in the log are history and
-    the warning must go once a pass succeeds, not at the next log rotation."""
-    t = text if text is not None else tail_log(4000)
+    the warning must go once a pass succeeds, not at the next log rotation.
+    A new day's log starts with no passes in it, so until one gets past that
+    point the losses at the end of the log before still count."""
+    t = text
+    if t is None:
+        t = tail_log(4000)
+        if PASSED_LOCK_POINT not in t:
+            t = _log_before() + t
     since = t.rfind(PASSED_LOCK_POINT)
     n = t.count("Lost four hour lock", since if since >= 0 else 0)
     return n if n >= LOST_LOCK_MIN else 0
@@ -801,7 +913,26 @@ def upload_history(days=7):
 
 
 # ---- the completion moment ----------------------------------------------
+def _write_whole(path, text):
+    """Replace a small file in one step, True on success. Opening it for writing
+    empties it first, so a full disk or a kill at that moment would lose a year
+    of history. The process id keeps the two monitors off each other's copy."""
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+
+
 DONE_MARK = "/config/.bb-first-backup-done"
+DONE_WAITING = "waiting"      # the mark's content while the first backup is still going
 CELEBRATE_DAYS = 7
 
 
@@ -810,12 +941,14 @@ def completion(data=None):
 
     A latch rather than a live reading: once written it is never celebrated
     again, so new files pushing the remainder back over the threshold cannot
-    replay it. Returns {days, total_bytes, done_at} while the moment is fresh,
-    None otherwise.
+    replay it. A backup already caught up when it is first seen finished some
+    other time, so that is latched without a word. Returns {days, total_bytes,
+    done_at} while the moment is fresh, None otherwise.
     """
     b = data if data is not None else backup_totals()
     mark = read(DONE_MARK)
-    if mark:
+    waiting = mark.strip() == DONE_WAITING
+    if mark and not waiting:
         m = re.search(r'done_at=(\d+) days=(\d+) bytes=(\d+)', mark)
         if not m:
             return None
@@ -834,6 +967,14 @@ def completion(data=None):
     if not b or not b.get("total") or not b.get("done"):
         return None
     if max(0, b["total"] - b["done"]) > b["total"] * CAUGHT_UP_FRACTION:
+        # On disk, so that a restart before the backup finishes does not make
+        # the finish look like old news.
+        if not waiting:
+            try:
+                with open(DONE_MARK, "w", encoding="utf-8") as fh:
+                    fh.write(DONE_WAITING + "\n")
+            except OSError:
+                pass
         return None
     # The day count comes from the client's record of when the first file
     # went up, not from first_backup(), which returns None the moment a backup
@@ -844,13 +985,13 @@ def completion(data=None):
     if not t.isdigit():
         return None
     days = int((time.time() - int(t) / 1000.0) / 86400.0)
-    try:
-        with open(DONE_MARK, "w", encoding="utf-8") as fh:
-            fh.write("done_at=%d days=%d bytes=%d\n"
-                     % (int(time.time()), days, b.get("total") or 0))
-    except OSError:
+    now = int(time.time()) if waiting else 0
+    if not _write_whole(DONE_MARK, "done_at=%d days=%d bytes=%d\n"
+                        % (now, days, b.get("total") or 0)):
         return None
-    return {"done_at": int(time.time()), "days": days,
+    if not waiting:
+        return None
+    return {"done_at": now, "days": days,
             "total_bytes": b.get("total") or 0}
 
 
@@ -920,7 +1061,9 @@ def backing_up_since():
 ETA_MAX = 100 * 365 * 86400
 ETA_MIN_SAMPLES = 3       # see _eta_trend
 
-ETA_HIST = "/config/.bb-eta-history"
+# {day: [when it was recorded, seconds left]}. Not .bb-eta-history, which held the
+# seconds alone and which an older image still reads.
+ETA_HIST = "/config/.bb-finish-history"
 ETA_STEADY = 0.02         # the steady band: see _eta_trend
 
 
@@ -930,6 +1073,9 @@ def _eta_trend(backup):
     One sample per day is recorded, because the question this answers is "is it
     better than yesterday", and an estimate compared with itself an hour ago
     only measures the jitter of the moving average it came from.
+
+    The finish times are compared, not the time left: on a backup that is
+    exactly on schedule, a day later there is a day less left.
     """
     if not backup or not backup.get("eta_seconds"):
         return None
@@ -940,6 +1086,7 @@ def _eta_trend(backup):
     if backup.get("eta_samples", 0) < ETA_MIN_SAMPLES:
         return None
     eta = backup["eta_seconds"]
+    now = time.time()
     today = time.strftime("%Y%m%d")
     try:
         hist = json.loads(read(ETA_HIST) or "{}")
@@ -948,21 +1095,18 @@ def _eta_trend(backup):
     except ValueError:
         hist = {}
     if hist.get(today) is None:
-        hist[today] = eta
+        hist[today] = [int(now), int(eta)]
         for day in sorted(hist)[:-14]:      # keep a fortnight
             del hist[day]
-        try:
-            with open(ETA_HIST, "w", encoding="utf-8") as fh:
-                json.dump(hist, fh)
-        except OSError:
-            pass
+        _write_whole(ETA_HIST, json.dumps(hist))
     prev_days = [d for d in sorted(hist) if d < today]
     if not prev_days:
         return None
-    prev = hist[prev_days[-1]]
-    if not prev:
+    try:
+        at, prev = hist[prev_days[-1]]
+        delta = int((now + eta) - (at + prev))
+    except (TypeError, ValueError):
         return None
-    delta = eta - prev
     # Steady means within two percent or within a day, whichever is larger: a
     # sub-day wobble on a short ETA is sampling noise, and on a six-month one
     # even two percent is several days, which is news.
@@ -1189,7 +1333,7 @@ def _part_size(fields, live):
     return live
 
 
-def _parts_progress(name, fsize, part):
+def _parts_progress(path, fsize, part):
     """(done, total) for a file Backblaze has split, or None for a single part.
 
     done comes from the completed-parts bundle already tracked for the file, so a
@@ -1199,7 +1343,7 @@ def _parts_progress(name, fsize, part):
         return None
     total = max(1, -(-fsize // part))
     for r in _recent:
-        if r.get("chunked") and r["name"] == name and r["done"] < r["total"]:
+        if r.get("chunked") and r["path"] == path and r["done"] < r["total"]:
             return (min(r["done"], total), total)
     return (0, total)
 
@@ -1336,17 +1480,39 @@ def scan_procs():
     return thr, sorted(xmls), has_fl, has_bt
 
 
+LOG_TAIL = 262144         # bytes read from the end of a transmit log
+
+
+def _transmit_logs():
+    """The transmit logs, newest first."""
+    return sorted((os.path.join(LOGDIR, f) for f in os.listdir(LOGDIR) if f.endswith(".log")),
+                  key=os.path.getmtime, reverse=True)
+
+
+def _tail_of(p):
+    with open(p, "rb") as fh:
+        fh.seek(0, 2)
+        fh.seek(max(0, fh.tell() - LOG_TAIL))
+        return fh.read().decode("utf-8", "replace")
+
+
 def tail_log(n=800):
     try:
-        fs = [os.path.join(LOGDIR, f) for f in os.listdir(LOGDIR) if f.endswith(".log")]
-        if not fs:
+        fs = _transmit_logs()
+        return "\n".join(_tail_of(fs[0]).splitlines()[-n:]) if fs else ""
+    except OSError:
+        return ""
+
+
+def _log_before():
+    """The end of the transmit log before the newest one, or "" when the newest is
+    too long for its tail to hold all of it: what the tail lacks may then be
+    further up the same log."""
+    try:
+        fs = _transmit_logs()
+        if len(fs) < 2 or os.path.getsize(fs[0]) > LOG_TAIL:
             return ""
-        p = max(fs, key=os.path.getmtime)
-        with open(p, "rb") as fh:
-            fh.seek(0, 2)
-            sz = fh.tell()
-            fh.seek(max(0, sz - 262144))
-            return "\n".join(fh.read().decode("utf-8", "replace").splitlines()[-n:])
+        return _tail_of(fs[1]) + "\n"
     except OSError:
         return ""
 
@@ -1488,6 +1654,7 @@ def gather(prev):
     o["mem"] = mem_info(host_total)
     o["memory_by_process"] = memory_by_process()
     o["backup"] = backup_totals()
+    o["setup"] = setup_state()
 
     threads, xmls, has_fl, has_bt = scan_procs()
     o["threads"] = threads
@@ -1514,35 +1681,6 @@ def gather(prev):
     o["_tx"] = (now, ts) if now > 0 else prev
     o["sess"] = _sess
 
-    # ETA rate: weighted average of (bytes / duration) over the last several
-    # *completed* transfers, not the raw 2s network-counter sample. Individual
-    # completions are measured data points, so this only moves when a new
-    # file finishes, without the jitter of bursty in-flight sampling. A live
-    # EMA is kept only as a fallback for the first minute or so, before any
-    # completions have landed.
-    global _rate_ema
-    if prev is not None:
-        _rate_ema = 0.15 * o["rate"] + 0.85 * _rate_ema
-    if o.get("backup"):
-        remaining = max(0, o["backup"]["total"] - o["backup"]["done"])
-        o["backup"]["remaining"] = remaining
-        hist_bytes = sum(b for b, s in _completed_hist)
-        hist_secs = sum(s for b, s in _completed_hist)
-        rate_bps = (hist_bytes / hist_secs) if hist_secs > 0 else (_rate_ema * 1048576)
-        if remaining == 0:
-            o["backup"]["eta_seconds"] = 0
-        elif rate_bps > 1e-6:
-            eta = remaining / rate_bps
-            # A backup starts on the small files, and a handful of those gives a
-            # per-byte rate low enough to extrapolate into the millennia: one
-            # observed run read "4259966d", about 11,600 years. A slow uplink
-            # can take years, so the ceiling is generous, but past it the
-            # number is arithmetic, not an estimate, so nothing is shown.
-            o["backup"]["eta_seconds"] = eta if eta <= ETA_MAX else None
-        else:
-            o["backup"]["eta_seconds"] = None
-        o["backup"]["eta_samples"] = len(_completed_hist)
-
     blob = tail_log()
     comps = [l for l in blob.splitlines() if "Leaving bztrans_thread_push" in l]
     times = [_secs(m.group(1)) for l in comps for m in [re.search(r'(\d\d:\d\d:\d\d)', l)] if m]
@@ -1561,6 +1699,53 @@ def gather(prev):
         if age <= 60:
             nchunks += 1
     o["chunks"] = nchunks
+
+    # ETA rate: weighted average of (bytes / duration) over the last several
+    # *completed* transfers, not the raw 2s network-counter sample. Individual
+    # completions are measured data points, so this only moves when a new
+    # file finishes, without the jitter of bursty in-flight sampling. A live
+    # EMA is kept only as a fallback for the first minute or so, before any
+    # completions have landed. It starts from nothing, so it is divided by the
+    # weight its readings carry so far: undivided, the first put the ETA at more
+    # than six times the truth. One reading is a burst or a gap, so the ETA waits
+    # for five.
+    global _rate_ema, _rate_polls, _last_moved
+    if prev is not None:
+        _rate_ema = 0.15 * o["rate"] + 0.85 * _rate_ema
+        _rate_polls += 1
+    live_bps = _rate_ema / (1 - 0.85 ** _rate_polls) * 1048576 if _rate_polls >= 5 else 0.0
+    if o.get("backup"):
+        remaining = max(0, o["backup"]["total"] - o["backup"]["done"])
+        o["backup"]["remaining"] = remaining
+        hist_bytes = sum(b for b, s in _completed_hist)
+        hist_secs = sum(s for b, s in _completed_hist)
+        rate_bps = (hist_bytes / hist_secs) if hist_secs > 0 else live_bps
+        # Those transfers say nothing about a backup that has since stopped: the
+        # date they give slides a day a day and still looks sure of itself. A
+        # large file on a slow line can go hours between completions, so bytes
+        # still leaving count as well, at a tenth of the rate or more, which
+        # leaves out the monitor's own page.
+        if hist_secs > 0:
+            if live_bps >= rate_bps * 0.1:
+                _last_moved = ts
+            # Small files never show as a completed transfer here, only as pushes in
+            # the log. While those land the backup is moving, at the live rate.
+            if ts - _last_moved > ETA_STALE:
+                rate_bps = live_bps if nchunks else 0.0
+        if remaining == 0:
+            o["backup"]["eta_seconds"] = 0
+        elif rate_bps > 1e-6:
+            eta = remaining / rate_bps
+            # A backup starts on the small files, and a handful of those gives a
+            # per-byte rate low enough to extrapolate into the millennia: one
+            # observed run read "4259966d", about 11,600 years. A slow uplink
+            # can take years, so the ceiling is generous, but past it the
+            # number is arithmetic, not an estimate, so nothing is shown.
+            o["backup"]["eta_seconds"] = eta if eta <= ETA_MAX else None
+        else:
+            o["backup"]["eta_seconds"] = None
+        o["backup"]["eta_samples"] = len(_completed_hist)
+
     sb = ss = 0
     for l in comps[-20:]:
         m = re.search(r'elapsedSec=(\d+).*?numBytes=(\d+) bytes', l)
@@ -1593,7 +1778,8 @@ def gather(prev):
 
     files = []
     cur = {}
-    cname, cmap, ctotal = _chunk_map()
+    cpath, cmap, ctotal = _chunk_map()
+    cname = cpath.split("\\")[-1] if cpath else None
     inflight_now = set()
     for x in xmls:
         xml = read(os.path.join(TDIR, x))
@@ -1623,16 +1809,6 @@ def gather(prev):
                 fsize = os.path.getsize("/config/wine/dosdevices/%s:%s" % (win[0].lower(), win[2:].replace("\\", "/")))
             except OSError:
                 pass
-        if fsize > part * 1.5 and name not in _logged:
-            _touch(_logged, name, True)
-            try:
-                with open(MPLOG, "a") as fh:
-                    fh.write("%s  file=%d part=%d ~parts=%d\n" % (time.strftime("%F %T"), fsize, part, -(-fsize // part)))
-                    for i, fl in enumerate(fields):
-                        fh.write("   [%02d] %r\n" % (i, fl))
-                    fh.write("\n")
-            except OSError:
-                pass
         try:
             el = ts - calendar.timegm(time.strptime(mg.group(1), "%Y%m%d%H%M%S"))
         except ValueError:
@@ -1640,14 +1816,14 @@ def gather(prev):
         pct = min(99.0, max(0.0, el * ptbps / part * 100)) if part > 0 else 0
         sha = fields[8] if len(fields) > 8 else ""
         if sha and sha in cmap:
-            seen = _chunk_seen_for(cname)
+            seen = _chunk_seen_for(cpath)
             seen[cmap[sha][0]] = "inflight"
             inflight_now.add(cmap[sha][0])
-        files.append((name, part, fsize, pct, _parts_progress(name, fsize, part)))
+        files.append((name, part, fsize, pct, _parts_progress(win, fsize, part)))
         # The thread file is named for its slot (bzt_003_bzt.xml) and rewritten
         # for every push on it, so the slot name says which thread, not which
         # push. The start stamp and the chunk hash together do.
-        cur[x] = (name, fsize, part, thr, newest_line(thr), mg.group(1) + ":" + sha)
+        cur[x] = (win, fsize, part, thr, newest_line(thr), mg.group(1) + ":" + sha)
     act = activity()
     # A small file completes before a poll can find a thread that carries it.
     # These files never enter the in-flight table. They also never reach
@@ -1663,7 +1839,7 @@ def gather(prev):
         last_named = _last_named[0]
         if last_named and last_named != act["file"] \
                 and not any(r["name"] == last_named for r in _recent):
-            _recent.append({"chunked": False, "small": True, "name": last_named, "thr": 0,
+            _recent.append({"id": next(_recent_id), "chunked": False, "small": True, "name": last_named, "thr": 0,
                             "t": time.strftime("%H:%M:%S"), "bytes": 0,
                             "secs": 0, "kbit": 0, "dedup": False})
         _last_named[0] = act["file"]
@@ -1677,7 +1853,7 @@ def gather(prev):
     # client naming it.
     live = bool(inflight_now) or bool(act and act.get("file") == cname)
     if cname and live:
-        seen = _chunk_seen_for(cname)
+        seen = _chunk_seen_for(cpath)
         for idx, st in list(seen.items()):
             if st == "inflight" and idx not in inflight_now:
                 seen[idx] = "sent"
@@ -1722,7 +1898,14 @@ def gather(prev):
     o["per_volume"] = per_volume()
     o["remaining_shape"] = remaining_shape(bt)
     o["perf"] = measured_perf()
-    o["health"] = health(bt)
+    o["inherit"] = inherit()
+    o["uploaded"] = uploaded(ts)
+    o["noupload_since"] = None
+
+    def waiting(kinds):
+        o["noupload_since"] = no_upload_since(o, kinds, bool(threads) and live_bps >= NOUPLOAD_MOVING, ts)
+        return o["noupload_since"]
+    o["health"] = health(bt, waiting)
     o["upload_success"] = upload_success_today()
     o["upload_history"] = upload_history()
     o["completion"] = completion(bt)
@@ -1735,7 +1918,6 @@ def gather(prev):
     o["skipped"] = skipped_files()
     o["skipped_list"] = skipped_list()
     o["pause_label"] = pause_label(o["pause"])
-    o["inherit"] = inherit()
     o["milestones"] = milestones(bt)
     o["progress_history"] = progress_history(data=bt)
     o["files"] = files
@@ -1748,18 +1930,27 @@ def gather(prev):
     # few parts short of its total (59/60, 57/60) in the completed table.
     ended = _pending[:]
     del _pending[:]
-    for xb, (nm, fs, part, thr, seen, ident) in _inflight.items():
+    # The uploads running at the last poll share the time since then equally.
+    global _polled
+    running = len(_inflight)
+    share = max(0.0, ts - _polled) / running if running else 0.0
+    _polled = ts
+    for xb, (path, fs, part, thr, seen, ident) in _inflight.items():
+        if part > 0 and fs > part * 1.5:
+            _touch(_upload_secs, path, _upload_secs.get(path, 0.0) + share)
         if xb in cur and cur[xb][5] == ident:
             continue
-        ended.append((nm, fs, part, thr, seen, 0))
-    for nm, fs, part, thr, seen, tries in ended:
+        ended.append((path, fs, part, thr, seen, running, 0))
+    for path, fs, part, thr, seen, running, tries in ended:
         lines = lines_after(thr, seen)
         if not lines:
             # Gone from the process table before its line reached the log.
             # Look again next poll rather than lose the part.
             if tries < PENDING_POLLS and len(_pending) < 50:
-                _pending.append((nm, fs, part, thr, seen, tries + 1))
+                _pending.append((path, fs, part, thr, seen, running, tries + 1))
             continue
+        _last_moved = ts
+        nm = path.split("\\")[-1]
         chunked = part > 0 and fs > part * 1.5
         # A single-part file gets its newest line: an unseen push before it on
         # the same thread was some other file, whose name nobody has. The parts
@@ -1778,18 +1969,25 @@ def gather(prev):
             mk = re.search(r'kBitsPerSec=(\d+)', line)
             kb = int(mk.group(1)) if mk else 0
             if not chunked:
-                _recent.append({"chunked": False, "name": nm, "thr": thr, "t": tstr_local,
+                _recent.append({"id": next(_recent_id), "chunked": False, "name": nm, "thr": thr, "t": tstr_local,
                                  "bytes": fs or nb, "secs": el, "kbit": kb})
                 if el > 0 and (fs or nb) > 0:
-                    _completed_hist.append((fs or nb, el))
+                    _completed_hist.append((fs or nb, el / running))
                 continue
-            b = next((r for r in _recent if r["chunked"] and r["name"] == nm and r["done"] < r["total"]), None)
+            # By path: files in different folders often share a name.
+            mine = [r for r in _recent if r["chunked"] and r["path"] == path]
+            b = next((r for r in mine if r["done"] < r["total"]), None)
             if b is None:
                 # Every multi-part file produces one push beyond its part count,
                 # consistently, across every sample looked at. Once a file's bundle
                 # is full that trailing push is that file finishing, not a fresh
-                # upload, so it is dropped rather than opening a second row.
-                if any(r["chunked"] and r["name"] == nm for r in _recent):
+                # upload, so it is dropped rather than opening a second row. Parts
+                # the client had to send again come the same way, so there can be
+                # more than one. A push that began well after the last of them is
+                # the file being sent again after a change.
+                if mine and ts - el - mine[-1]["seen"] <= TRAILING_PUSH:
+                    mine[-1]["seen"] = ts
+                    _upload_secs.pop(path, None)
                     continue
                 if part < _MIN_PART:
                     # A part size this small cannot be the configured one, and a
@@ -1800,17 +1998,19 @@ def gather(prev):
                 # The client's chunk map is the exact count while the file
                 # is the one being worked on, and the size divided by the part size
                 # stands in when it is not.
-                total = ctotal if (cname == nm and ctotal) else max(1, -(-fs // part))
-                try:
-                    with open(MPLOG, "a") as fh:
-                        fh.write("%s  BUNDLE %s file=%d part=%d total=%d\n"
-                                 % (time.strftime("%F %T"), nm[:60], fs, part, total))
-                except OSError:
-                    pass
-                b = {"chunked": True, "name": nm, "done": 0, "total": total,
+                total = ctotal if (cpath == path and ctotal) else max(1, -(-fs // part))
+                b = {"id": next(_recent_id), "chunked": True, "name": nm, "path": path, "done": 0, "total": total,
                      "bytes": 0, "first": end - el, "last": end}
                 _recent.append(b)
+            # The log's times are times of day, so past midnight UTC they start
+            # again from nothing. Without the day put back, a file sent across
+            # midnight seemed to have taken all of one.
+            while b["last"] - end > 43200:
+                end += 86400
+            if cpath == path and ctotal > b["total"]:
+                b["total"] = ctotal          # the client was still listing its chunks
             b["done"] += 1
+            b["seen"] = ts
             b["bytes"] += nb
             b["t"] = tstr_local
             b["first"] = min(b["first"], end - el)
@@ -1818,11 +2018,9 @@ def gather(prev):
             _recent.remove(b)
             _recent.append(b)
             if b["done"] >= b["total"]:      # whole multi-part file now finished
-                span = b["last"] - b["first"]
-                if span < 0:
-                    span += 86400            # parts straddling midnight
-                if span > 0 and b["bytes"] > 0:
-                    _completed_hist.append((b["bytes"], span))
+                spent = _upload_secs.pop(path, 0.0)
+                if spent > 0 and b["bytes"] > 0:
+                    _completed_hist.append((b["bytes"], spent))
     del _recent[:-10]
     _inflight = cur
     o["recent"] = list(_recent)
@@ -1853,7 +2051,8 @@ def pause_label(p):
 
     {who: "here"|"client"|"unknown", title, detail, code, until, until_str}.
     `until_str` is local wall-clock, because "until 21:40" is what a person can
-    act on and an epoch is not.
+    act on and an epoch is not. For a pause held by quiet hours or by a pause until
+    a chosen time it is when that ends, and `until` is still the client's deadline.
     """
     if not p or not p.get("paused"):
         return None
@@ -1861,9 +2060,12 @@ def pause_label(p):
     who, title, detail = PAUSE_REASONS.get(
         code, ("unknown", "Paused by the client", "Reason %s." % code if code else ""))
     until = p.get("until")
+    until_str = time.strftime("%H:%M", time.localtime(until)) if until else None
+    held = bbquiet.pause_words() if who == "here" else None
+    if held:
+        title, until_str = held
     return {"who": who, "title": title, "detail": detail, "code": code,
-            "until": until,
-            "until_str": time.strftime("%H:%M", time.localtime(until)) if until else None}
+            "until": until, "until_str": until_str}
 
 
 # ---- milestones -----------------------------------------------------------------
@@ -1885,10 +2087,14 @@ def milestones(data=None):
     if not b or not b.get("total") or not b.get("done"):
         return None
     try:
-        marks = json.loads(read(MILESTONES_MARK) or "{}")
-        if not isinstance(marks, dict):
-            marks = {}
+        marks = json.loads(read(MILESTONES_MARK))
     except ValueError:
+        marks = None
+    # No record means this is the first look at the backup, so whatever it has
+    # already passed was passed some other time and is recorded as long ago. With
+    # a record, a milestone missing from it was still ahead when it was written.
+    first_look = not isinstance(marks, dict)
+    if first_look:
         marks = {}
     pct = b.get("pct") or 0.0
     # A tebibyte, because human() renders TB at 1024^4 and the banner sits beside
@@ -1898,17 +2104,13 @@ def milestones(data=None):
     reached = {"pct25": pct >= 25, "pct50": pct >= 50, "pct75": pct >= 75,
                "tb1": b["done"] >= 1099511627776}
     now = int(time.time())
-    changed = False
+    changed = first_look
     for key, _ in _MILESTONES:
         if reached[key] and key not in marks:
-            marks[key] = now
+            marks[key] = 0 if first_look else now
             changed = True
     if changed:
-        try:
-            with open(MILESTONES_MARK, "w", encoding="utf-8") as fh:
-                json.dump(marks, fh)
-        except OSError:
-            pass
+        _write_whole(MILESTONES_MARK, json.dumps(marks))
     fresh = [{"key": k, "label": lbl, "at": marks[k]}
              for k, lbl in _MILESTONES
              if k in marks and now - marks[k] <= MILESTONE_FRESH]
@@ -1940,14 +2142,374 @@ def progress_history(record=True, data=None):
                 hist[today] = round(b["pct"], 2)
                 for day in sorted(hist)[:-PROGRESS_KEEP]:
                     del hist[day]
-                try:
-                    with open(PROGRESS_HIST, "w", encoding="utf-8") as fh:
-                        json.dump(hist, fh)
-                except OSError:
-                    pass
+                _write_whole(PROGRESS_HIST, json.dumps(hist))
     if not hist:
         return None
     return [{"day": d, "pct": hist[d]} for d in sorted(hist)]
+
+
+# ---- uploaded per day --------------------------------------------------------------
+# Counted from the transmit logs. When a push ends well the client writes
+# "Leaving bztrans_thread_push - very successful ... elapsedSec=9,
+# numBytes=10485760 bytes ..., kBitsPerSec=9320", with the size beside the time
+# it took and the rate, so numBytes is what that push carried. A push that
+# failed is not counted. Nor is a file the datacentre already held, because no
+# push runs for it: the client checks it and its transmission report says
+# "dedup - 0 bytes". The change in the "done" total has those files in it, and
+# changes to the selection as well. The report also has a row per request, but
+# only its dedup rows have been seen here, so its sizes are not used.
+#
+# There is a log for each day of the month and the same file is used again a
+# month later. They can run to hundreds of megabytes, so each is read on from
+# where the last poll stopped. The offsets and the totals they account for are
+# written together in one file, so a restart reads on from the last save and
+# counts every push once. Only bb-monitor-web follows the logs and writes the
+# file (UPLOADS_OWNER). bb-monitor shows what it says.
+UPLOADS = "/config/.bb-uploads"
+UPLOADS_OWNER = False
+UPLOADS_KEEP = 8             # local days kept in the file, one more than is shown
+UPLOADS_SHOWN = 7
+UPLOADS_CHUNK = 4 << 20      # bytes of log read in one poll, over all the logs
+UPLOADS_SAVE = 60            # seconds between saves while something changes
+UPLOADS_BEAT = 300           # and while nothing does, so a reader can tell it is live
+UPLOADS_STALE = 900          # a file older than this says nothing about now
+UPLOADS_GONE = 31            # logs no longer in the folder whose offsets are kept
+_HEAD = 1024                 # bytes that tell one month's log from the next
+_PUSH = b"Leaving bztrans_thread_push"
+_MINUTE = re.compile(rb"^\d{4}-\d\d-\d\d \d\d:\d\d", re.M)
+_NUMBYTES = re.compile(rb"numBytes=(\d{1,12}) bytes")
+
+
+def _new_uploads():
+    return {"days": {}, "logs": {}, "last": None, "from": None, "behind": False,
+            "sizes": {}, "saved": 0, "dirty": False, "loaded": False,
+            # These belong to the warning about no uploads: see no_upload_since().
+            "since": None, "warn": False, "schedule": None, "boot": None, "held": None, "checked": 0}
+
+
+_uploads = _new_uploads()
+
+
+def _local_day(epoch):
+    return time.strftime("%Y%m%d", time.localtime(epoch))
+
+
+def _days_back(now, n):
+    """The local days up to today, oldest first. Taken from noon, because a day is
+    23 or 25 hours long twice a year."""
+    t = time.localtime(now)
+    return [_local_day(time.mktime((t.tm_year, t.tm_mon, t.tm_mday - i, 12, 0, 0, 0, 0, -1)))
+            for i in range(n - 1, -1, -1)]
+
+
+def _utc_stamp(raw):
+    """Epoch of b"2026-09-09 12:00:06", or of the same without the seconds."""
+    try:
+        return calendar.timegm((int(raw[0:4]), int(raw[5:7]), int(raw[8:10]),
+                                int(raw[11:13]), int(raw[14:16]), int(raw[17:19] or 0), 0, 0, 0))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _uploads_file():
+    """The saved record, or None. A file cut short or edited by hand counts as
+    none, and the logs are then read again."""
+    try:
+        d = json.loads(read(UPLOADS) or "{}")
+        return {"days": {str(k): int(v) for k, v in d["days"].items() if len(k) == 8 and k.isdigit()},
+                # An older record does not say when each log was last written to.
+                "logs": {str(k): [int(x) for x in (v[0], v[1], v[2], v[3] if len(v) > 3 else d["at"])]
+                         for k, v in d["logs"].items()},
+                "last": int(d["last"]) if d.get("last") else None,
+                "from": int(d["from"]) if d.get("from") else None,
+                "behind": bool(d.get("behind")), "saved": int(d["at"]),
+                "since": int(d["since"]) if d.get("since") else None, "warn": bool(d.get("warn")),
+                "schedule": str(d["schedule"]) if d.get("schedule") else None, "boot": d.get("boot")}
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError):
+        return None
+
+
+def _uploads_load(now):
+    """Take up the record the last run left. Its wait for an upload goes on only
+    if that run ended just now in this same container: after a longer gap, or a
+    restart that stopped the client as well, the three hours start again."""
+    u, boot = _uploads, _container_id()
+    u.update(_uploads_file() or {}, loaded=True)
+    if u["since"] is None or u["boot"] != boot or not 0 <= now - u["saved"] <= UPLOADS_STALE:
+        u.update(since=int(now), warn=False, boot=boot)
+
+
+def _container_id():
+    """What tells this start of the container from the last: when its first
+    process started, in clock ticks since the host did."""
+    f = read(PROC + "/1/stat").rpartition(")")[2].split()
+    return f[19] if len(f) > 19 else None
+
+
+def _uploads_save(now, at_once=False):
+    u = _uploads
+    wait = 0 if at_once else UPLOADS_SAVE if u["dirty"] else UPLOADS_BEAT
+    if 0 <= now - u["saved"] < wait:
+        return
+    # Taken as saved even when the disk is full, so that is tried once a minute.
+    u["saved"], u["dirty"] = int(now), False
+    _write_whole(UPLOADS, json.dumps({"at": int(now), "days": u["days"], "logs": u["logs"],
+                                      "last": u["last"], "from": u["from"], "behind": u["behind"],
+                                      "since": u["since"], "warn": u["warn"],
+                                      "schedule": u["schedule"], "boot": u["boot"]}))
+
+
+def _count_pushes(data, now):
+    """Add whole log lines to the day totals."""
+    u = _uploads
+    oldest = _days_back(now, UPLOADS_KEEP)[0]
+    # Any line at all shows that the client was running that day, which is the
+    # difference between a day with nothing uploaded and a day with no reading.
+    for raw in set(_MINUTE.findall(data)):
+        at = _utc_stamp(raw)
+        if at is None or at > now + 86400:
+            continue
+        if u["from"] is None or at < u["from"]:
+            u["from"] = at
+        if _local_day(at) >= oldest:
+            u["days"].setdefault(_local_day(at), 0)
+    pos = data.find(_PUSH)
+    while pos >= 0:
+        end = data.find(b"\n", pos)
+        line = data[data.rfind(b"\n", 0, pos) + 1:end if end >= 0 else len(data)]
+        at = _utc_stamp(line[:19]) if _MINUTE.match(line) else None
+        if at is not None and at <= now + 86400 and b"very successful" in line:
+            m = _NUMBYTES.search(line)
+            if m and _local_day(at) >= oldest:
+                u["days"][_local_day(at)] += int(m.group(1))
+            # A push counts as an upload whatever its size, even if none is given.
+            if at <= now + 60 and at > (_last_push(now) or 0):
+                u["last"] = at
+        pos = data.find(_PUSH, end) if end >= 0 else -1
+
+
+def _follow_log(name, size, room, now):
+    """Read one log on from its offset, up to `room` bytes. Returns the bytes
+    read, or None when the log cannot be read."""
+    logs = _uploads["logs"]
+    try:
+        with open(os.path.join(LOGDIR, name), "rb") as fh:
+            head, mtime = fh.read(_HEAD), int(os.fstat(fh.fileno()).st_mtime)
+            at, hlen, crc, seen = logs.get(name, (0, 0, 0, 0))
+            # Used again since when it does not begin as it did. One that does,
+            # and is shorter than what was read, lost its end in a power cut:
+            # those lines are counted, so only what comes next is new. A log now
+            # shorter than its fingerprint cannot match, and is far more often a
+            # month's new log than a cut one, so it is read from its start. That
+            # counts at most _HEAD bytes of lines twice.
+            at = min(at, size) if zlib.crc32(head[:hlen]) == crc else 0
+            fh.seek(at)
+            data = fh.read(min(room, max(0, size - at)))
+    except OSError:
+        return None
+    # The client may be half way through its last line, which waits for the rest.
+    # A line longer than a whole read would wait for ever, so that is passed over.
+    whole = data.rfind(b"\n") + 1
+    if not whole and len(data) >= UPLOADS_CHUNK:
+        whole = len(data)
+    _count_pushes(data[:whole], now)
+    logs[name] = [at + whole, len(head), zlib.crc32(head), max(seen, mtime)]
+    return len(data)
+
+
+def _forget_logs(names):
+    """Drop what is known of the logs that are not in `names`. An offset stays
+    while a day its log was written on is in the totals: a log can be missing for
+    one poll, and would be counted twice when it came back."""
+    u = _uploads
+    for f in [f for f in u["sizes"] if f not in names]:
+        del u["sizes"][f]
+    oldest = min(u["days"], default="99999999")
+    gone = sorted(((e[3], f) for f, e in u["logs"].items() if f not in names), reverse=True)
+    for i, (seen, f) in enumerate(gone):
+        if i >= UPLOADS_GONE or _local_day(seen) < oldest:
+            del u["logs"][f]
+
+
+def _drop_future(now):
+    """Read the logs again when a day on record is still to come. The clock was
+    ahead then or is behind now, as on a host that starts before its time is set,
+    and only the logs tell which days were real."""
+    u, tomorrow = _uploads, _local_day(now + 86400)
+    if any(d > tomorrow for d in u["days"]):
+        u.update(days={}, logs={}, sizes={}, **{"from": None})
+
+
+def _last_push(now):
+    """When the last push landed, or None. One dated in the future is kept, in case
+    it is the clock that is wrong, and says nothing until the clock agrees."""
+    last = _uploads["last"]
+    return last if last and last <= now + 60 else None
+
+
+def _follow_logs(now):
+    """Bring the totals up to date from the logs."""
+    u = _uploads
+    if not u["loaded"]:
+        _uploads_load(now)
+    # A gap this long between saves is a clock that was put right or a host that
+    # slept. Neither is time in which the backup could have uploaded.
+    if now - u["saved"] > UPLOADS_STALE:
+        u["since"] = int(now)
+    # A log not written to since the oldest day began has nothing for these days.
+    t = time.strptime(_days_back(now, UPLOADS_KEEP)[0], "%Y%m%d")
+    since = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, -1))
+    _drop_future(now)
+    found = []
+    try:
+        for f in os.listdir(LOGDIR):
+            if f.endswith(".log"):
+                st = os.stat(os.path.join(LOGDIR, f))
+                if st.st_mtime > now + 86400:
+                    continue                          # read once the clock is right
+                if st.st_mtime >= since:
+                    found.append((st.st_mtime_ns, st.st_size, f))
+                elif u["from"] is None or st.st_mtime < u["from"]:
+                    u["from"] = int(st.st_mtime)      # it still shows how far back the logs go
+    except OSError:
+        return
+    room, behind = UPLOADS_CHUNK, False
+    # Newest first, so today is right soonest while a week of logs is read in.
+    for mtime, size, f in sorted(found, reverse=True):
+        if u["sizes"].get(f) == (mtime, size):
+            continue
+        if room <= 0:
+            behind = True
+            break
+        before = list(u["logs"].get(f, ()))
+        got = _follow_log(f, size, room, now)
+        if got is None:
+            behind = True
+            continue
+        u["dirty"] = u["dirty"] or u["logs"][f] != before
+        room -= got
+        if room > 0:
+            u["sizes"][f] = (mtime, size)
+        else:
+            behind = True
+    u["behind"] = behind
+    for day in sorted(u["days"])[:-UPLOADS_KEEP]:
+        del u["days"][day]
+    _forget_logs({f for _, _, f in found})
+
+
+def uploaded(now=None):
+    """What was uploaded on each of the last seven local days, or None before
+    any log has been read: {days: [{day, bytes, partial}], today_bytes,
+    yesterday_bytes, total_bytes, average_bytes, average_days, last_at,
+    catching_up}. `bytes` is None for a day the logs have no line for."""
+    now = now if now is not None else time.time()
+    if UPLOADS_OWNER:
+        _follow_logs(now)
+        _uploads_save(now)
+        u = _uploads
+    else:
+        u = _uploads_file()
+        if not u or now - u["saved"] > UPLOADS_STALE:
+            return None
+    if u["from"] is None:
+        return None
+    first = _local_day(u["from"])
+    # A few minutes at the start of a day are the gap between two lines.
+    late = _local_day(u["from"] - 600) == first
+    days = [{"day": d, "bytes": u["days"].get(d),
+             "partial": d in u["days"] and (u["behind"] or (late and d == first))}
+            for d in _days_back(now, UPLOADS_SHOWN)]
+    seen = [r["bytes"] for r in days if r["bytes"] is not None]
+    # Today is not over and a day partly seen is short, so neither is averaged.
+    whole = [r["bytes"] for r in days[:-1] if r["bytes"] is not None and not r["partial"]]
+    return {"days": days, "today_bytes": days[-1]["bytes"], "yesterday_bytes": days[-2]["bytes"],
+            "total_bytes": sum(seen) if seen else None,
+            "average_bytes": sum(whole) // len(whole) if whole else None, "average_days": len(whole),
+            "last_at": u["last"] if u["last"] and u["last"] <= now + 60 else None,
+            "catching_up": u["behind"]}
+
+
+# ---- nothing uploaded for three hours -------------------------------------------------
+# A backup with files waiting, that is not paused, scanning or held up by
+# something already reported, should land a push now and then. When none has for
+# three hours, that is worth a warning.
+#
+# Which warning is raised when two could be:
+#   stale      needs a backup that has caught up, and this one a backup that has
+#              not, so the two are never true together.
+#   lostlock   wins, and so do a safety freeze, a failed renewal and an expired
+#              licence. Each names the cause, and this is what follows from it.
+#   stalled    is not a warning on the pages but a notification from bb-health,
+#              which names the fault after 20 minutes. It wins there: see
+#              bbnotify.observe(). The pages show this one.
+NOUPLOAD_AFTER = 3 * 3600
+# Bytes a second that count as a part on its way. Twenty threads sending 10 MB
+# parts at less than this land none in three hours. The network counter also
+# has the desktop and these pages in it, so a push has to be running as well.
+NOUPLOAD_MOVING = 20480
+
+
+def _client_stopped():
+    """Whether the client reports a freeze or a licence that stops the backup. A
+    licence that is only due to expire does not."""
+    kinds = {k for k, _ in bbconfig.health()}
+    if "licence" in kinds:
+        days = bbconfig.licence_words((bbconfig.cached() or {}).get("license"))["days_left"]
+        if days is None or days < 0:
+            return True
+    return bool(kinds & {"frozen", "renewal"})
+
+
+def _no_upload_due(o, kinds, schedule):
+    """Whether something explains why nothing is being uploaded. Quiet hours do so by
+    the pause they set. Their timetable is not looked at, because a window can be
+    skipped or the backup started by hand in it, and it should then be uploading."""
+    b = o.get("backup") or {}
+    return bool(not signed_in()
+                or (o.get("pause") or {}).get("paused")
+                or o.get("scan") or (o.get("state") or "").startswith(("Scanning", "Producing"))
+                or o.get("inherit")
+                or kinds & {"frozen", "lostlock"} or _client_stopped()
+                or (b.get("total") and _caught_up(b))
+                or (schedule and not schedule.lower().startswith("contin")))
+
+
+def no_upload_since(o, kinds, moving=False, now=None):
+    """When the wait for an upload began, once it has lasted three hours, or None.
+
+    The three hours start again after each upload, and after anything that
+    explains why there was none. They do not start again for a reading that is
+    missing, because the client rewrites its files and its settings take a minute
+    to read after a restart. The answer then stays as it was. A schedule never
+    yet read is one of those: a person who has the client back up once a day
+    would otherwise be told of a fault every day.
+    """
+    now = now if now is not None else time.time()
+    if not UPLOADS_OWNER:
+        u = _uploads_file()
+        return u["since"] if u and u["warn"] and now - u["saved"] <= UPLOADS_STALE else None
+    u = _uploads
+    said = ((bbconfig.cached() or {}).get("schedule") or {}).get("backup_schedule_type")
+    if isinstance(said, str) and said:
+        u["schedule"] = said
+    held = _no_upload_due(o, kinds, u["schedule"])
+    # After a restart the client checks files that Backblaze already holds, for
+    # hours on a large set. Nothing is sent and nothing is wrong.
+    checked = max([r["id"] for r in _recent if r.get("dedup")] or [0])
+    since = min(u["since"] or now, now)
+    if held or moving or checked > u["checked"]:
+        since = now
+    if _last_push(now):
+        since = max(since, min(u["last"], now))
+    # Until the logs are read to the end, the last push found is an old one.
+    known = bool((o.get("backup") or {}).get("total") and u["schedule"] and not u["behind"])
+    warn = now - since >= NOUPLOAD_AFTER and (known or u["warn"])
+    changed = (warn, held) != (u["warn"], u["held"])
+    u.update(since=int(since), warn=warn, held=held, checked=checked)
+    if changed:
+        _uploads_save(now, at_once=True)
+    return u["since"] if warn else None
 
 
 # ---- per-drive progress ----------------------------------------------------------

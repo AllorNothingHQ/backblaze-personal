@@ -47,7 +47,7 @@ def _int_in(lo, hi):
     def check(v):
         try:
             n = int(v)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):     # JSON may carry Infinity
             raise ValueError("must be a whole number")
         if not (lo <= n <= hi):
             raise ValueError("must be between %d and %d" % (lo, hi))
@@ -159,6 +159,17 @@ def ready():
 _launched = {"at": 0.0, "up": False}
 
 
+def _is_client(cmdline):
+    """Whether a /proc cmdline is bzbui.exe running, by its program alone.
+
+    startapp.sh copies and greps the client's files before it launches it, and
+    bb-health greps for the name, so each of those has bzbui.exe among its
+    arguments with no client up. Wine puts the program first, as a Unix path
+    or a Windows one depending on the Wine and on what started it.
+    """
+    return re.split(rb"[/\\]", cmdline.split(b"\0", 1)[0])[-1] == b"bzbui.exe"
+
+
 def _client_launched():
     now = time.time()
     if now - _launched["at"] < 10:
@@ -170,7 +181,7 @@ def _client_launched():
                 continue
             try:
                 with open("/proc/%s/cmdline" % pid, "rb") as fh:
-                    if b"bzbui.exe" in fh.read():
+                    if _is_client(fh.read()):
                         up = True
                         break
             except OSError:
@@ -390,13 +401,17 @@ def preview(key, value):
     return ok, (out if ok else detail)
 
 
-def write(key, value):
+def write(key, value, refresh=True):
     """Apply one setting. (ok, detail). Refreshes the cache on success, so a
-    caller reading straight afterwards sees the new value rather than the old."""
+    caller reading straight afterwards sees the new value rather than the old.
+    A caller with several to write passes refresh=False and calls
+    read(force=True) once at the end, because each refresh is a Wine start for
+    every path in PATHS."""
     key, value = _validate(key, value)
     ok, out, detail = _run(["configure", "-v", "%s=%s" % (key, _fmt(value))])
     if ok:
-        read(force=True)
+        if refresh:
+            read(force=True)
         return True, out or "set"
     return False, detail or "bzcli refused the change"
 

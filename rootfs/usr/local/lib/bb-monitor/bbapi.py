@@ -28,6 +28,11 @@ SETTINGS = DIR + "/settings.json"      # {"enabled": bool}, absent means on
 _tlock = threading.RLock()
 
 
+class StoreError(OSError):
+    """The store cannot be opened for writing. The text is a whole sentence for
+    the page or the terminal, with the command that puts it right."""
+
+
 @contextlib.contextmanager
 def _mutate():
     os.makedirs(DIR, exist_ok=True)
@@ -41,8 +46,16 @@ def _mutate():
         pass        # not ours to tighten, which _own_like_config reports on
     _own_like_config(DIR)
     with _tlock:
-        fd = os.open(LOCK, os.O_CREAT | os.O_RDWR, 0o600)
         try:
+            fd = os.open(LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        except OSError as exc:
+            raise StoreError("Cannot save: %s could not be opened (%s). If it belongs to another "
+                             "user, run: docker exec Backblaze64 chown -R --reference=%s %s"
+                             % (LOCK, exc.strerror, os.path.dirname(DIR), DIR)) from exc
+        try:
+            # A lock first made by root would shut the service out of every
+            # later write. Root puts an existing one right here too.
+            _own_like_config(LOCK)
             fcntl.flock(fd, fcntl.LOCK_EX)
             yield
         finally:
@@ -129,8 +142,10 @@ def _own_like_config(path):
     """
     try:
         st = os.stat(os.path.dirname(DIR) or "/config")
-        if os.stat(path).st_uid != st.st_uid or os.stat(path).st_gid != st.st_gid:
-            os.chown(path, st.st_uid, st.st_gid)
+        # Never through a link: root runs this in a folder another user can write to.
+        now = os.lstat(path)
+        if (now.st_uid, now.st_gid) != (st.st_uid, st.st_gid):
+            os.lchown(path, st.st_uid, st.st_gid)
     except OSError:
         pass    # not privileged enough to change it, so it is already ours
 

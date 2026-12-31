@@ -14,7 +14,8 @@ chmod +x /startapp.sh \
     /usr/local/bin/bb-settings /usr/local/lib/bb-entrypoint.sh \
     /etc/services.d/bb-watchdog/run /etc/services.d/bb-monitor-web/run \
     /etc/services.d/bb-restart/run /etc/services.d/bb-restart/respawn \
-    /etc/services.d/bb-restart/shutdown_on_terminate
+    /etc/services.d/bb-restart/shutdown_on_terminate \
+    /etc/cont-init.d/86-bzvol-owner.sh
 
 # The supervisor RUNS a .dep marker that is executable, and an empty one fails with
 # "command failed (126)". A checkout on Windows marks every file executable, so a local
@@ -52,6 +53,9 @@ bash -n /startapp.sh
 grep -q BACKBLAZE_VERSION /startapp.sh
 grep -q bb-wine-switches.sh /startapp.sh
 grep -q bb-mountpoints.sh /startapp.sh
+grep -q bb-drive-access.sh /startapp.sh
+grep -q /usr/local/lib/installer-redraw.exe /startapp.sh
+test -s /usr/local/lib/installer-redraw.exe
 sh -n /usr/local/bin/bb-doctor
 sh -n /usr/local/bin/bb-health
 for part in asuser skipped drives config passes; do
@@ -66,6 +70,8 @@ sh -n /etc/services.d/bb-restart/run
 grep -q bbcontainer /usr/local/lib/bb-entrypoint.sh
 test -e /etc/services.d/default/bb-restart.dep
 sh -n /usr/local/lib/bb-mountpoints.sh
+sh -n /usr/local/lib/bb-drive-access.sh
+sh -n /etc/cont-init.d/86-bzvol-owner.sh
 python3 -m py_compile /usr/local/bin/bb-report /usr/local/bin/bb-monitor-web
 grep -q _bzcli_settings /usr/local/bin/bb-report
 for f in /usr/local/lib/bb-monitor/*.py; do python3 -m py_compile "$f"; done

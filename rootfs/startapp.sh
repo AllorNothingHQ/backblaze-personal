@@ -3,8 +3,17 @@ set -x
 
 # Define globals
 local_version_file="${WINEPREFIX}dosdevices/c:/ProgramData/Backblaze/bzdata/bzreports/bzserv_version.txt"
+account_file="${WINEPREFIX}dosdevices/c:/ProgramData/Backblaze/bzdata/bzinfo.xml"
 install_exe_path="${WINEPREFIX}dosdevices/c:/"
 log_file="${STARTUP_LOGFILE:-${WINEPREFIX}dosdevices/c:/backblaze-wine-startapp.log}"
+# There once the client has been launched. Until somebody signs in, that is how the
+# web pages tell a closed installer from one still being downloaded. /tmp outlives
+# a restart of the container, so an old one is removed first.
+client_launched="/tmp/.bb-client-launched"
+# Left by the web page to ask for the installer again (bbinstaller.py). It holds
+# nothing: only that it is there counts.
+installer_request="/tmp/.bb-installer-request"
+rm -f "$client_launched" "$installer_request"
 
 export WINEARCH="win64"
 export WINEDLLOVERRIDES="mscoree=" # Disable Mono installation
@@ -40,7 +49,7 @@ if [ ! -f "${WINEPREFIX}system.reg" ]; then
     wineserver -w
 fi
 
-# Map the host backup drives (/drive_d .. /drive_z) to Wine drive letters by
+# Map the host backup drives (/drive_d .. /drive_y) to Wine drive letters by
 # creating dosdevices symlinks. This MUST happen here - before the first Wine
 # command that starts the long-lived wineserver (force_windows_10 below). Wine
 # only enumerates its drives when the server starts, so a symlink created later
@@ -55,6 +64,32 @@ for x in {d..z}; do
         ln -s "/drive_${x}/" "${WINEPREFIX}dosdevices/${x}:"
     fi
 done
+# A prefix has z: -> / from the moment Wine creates it, so the loop above leaves
+# Z: alone. It stays that way: Wine needs a drive letter that covers the
+# container's own files, such as the program that runs the installer.
+if test -d "/drive_z" && ! test "${WINEPREFIX}dosdevices/z:" -ef "/drive_z"; then
+    log_message "DRIVE: /drive_z is not mapped, because Wine uses Z: for the container's own files. Mount that folder as one of /drive_d to /drive_y instead"
+fi
+
+# Say which drives are protected from everything in this container, and which
+# ones the client will refuse because it has nowhere to write on them. A drive
+# mounted read-only needs its .bzvol folder mounted again on top of it.
+if [ -r /usr/local/lib/bb-drive-access.sh ]; then
+    . /usr/local/lib/bb-drive-access.sh
+    for x in {d..y}; do
+        test -d "/drive_${x}" || continue
+        _da_letter="$(printf '%s' "$x" | tr 'a-z' 'A-Z')"
+        # Traced, the check would add a dozen lines to the log for each drive.
+        case "$({ set +x; } 2>/dev/null; bb_drive_access "/drive_${x}")" in
+            protected)
+                log_message "DRIVE: ${_da_letter}: is mounted read-only, with a .bzvol folder that Backblaze can write to" ;;
+            read-only)
+                log_message "DRIVE: ${_da_letter}: is read-only and has no .bzvol folder that Backblaze can write to, which it needs to back the drive up. Mount that folder too: -v <host folder>/.bzvol:/drive_${x}/.bzvol" ;;
+            denied)
+                log_message "DRIVE: ${_da_letter}: user $(id -u) cannot write to /drive_${x}/.bzvol, which Backblaze needs to back the drive up. Run bb-doctor for the repair" ;;
+        esac
+    done
+fi
 
 # Which drives show their mount points (ZFS datasets) as plain folders, so the
 # client backs up what is inside them. The fork's Wine (the beta and
@@ -65,6 +100,9 @@ done
 if [ -r /usr/local/lib/bb-mountpoints.sh ]; then
     . /usr/local/lib/bb-mountpoints.sh
     _mp_value="$(bb_mountpoints_value)"
+    if bb_mountpoints_ignored; then
+        log_message "DRIVE: MOUNTPOINTS_AS_DIRS=${MOUNTPOINTS_AS_DIRS} is not understood, so it is left off. Use all, off or drive letters such as d,e"
+    fi
     if [ -n "$_mp_value" ] && [ -r /usr/local/lib/bb-wine-switches.sh ] \
        && [ "$(. /usr/local/lib/bb-wine-switches.sh; bb_ws_state WINE_MOUNTPOINTS_AS_DIRS)" = absent ]; then
         log_message "DRIVE: datasets as folders is set, but this Wine has no such patch (it needs latest-patched or the beta)"
@@ -226,8 +264,26 @@ handle_error() {
     start_app # Start app even if there is a problem with the updater
 }
 
+# A download that stalls is given up after a minute, so it cannot hold up
+# start-up for ever. There is no limit on the whole download, because a slow
+# line may need a long time.
+bounded_curl() {
+    curl "$@" --connect-timeout 20 --speed-limit 1024 --speed-time 60
+}
+
+# Without a client there is nothing to start, so fetch_and_install returns and
+# the first install tries again. With one, it is started as it is.
+install_failed() {
+    if client_usable; then
+        handle_error "$1"
+    else
+        log_message "Error: $1"
+    fi
+}
+
+# Returns 1 if it could not install the client and there is none to start.
 fetch_and_install() {
-    cd "$install_exe_path" || handle_error "INSTALLER: can't navigate to $install_exe_path"
+    cd "$install_exe_path" || { install_failed "INSTALLER: can't navigate to $install_exe_path"; return 1; }
     log_message "INSTALLER: downloading the latest Backblaze installer"
     # a pinned BACKBLAZE_VERSION comes from Backblaze's versioned URL,
     # the newest client otherwise.
@@ -236,7 +292,13 @@ fetch_and_install() {
         installer_url="https://secure.backblaze.com/api/install_backblaze?file=bzinstall-win32-${BACKBLAZE_VERSION}.exe"
         log_message "INSTALLER: BACKBLAZE_VERSION=${BACKBLAZE_VERSION}, fetching that installer"
     fi
-    curl -fL "$installer_url" --output "install_backblaze.exe" || handle_error "INSTALLER: failed to download installer"
+    http_code="$(bounded_curl -fL "$installer_url" --output "install_backblaze.exe" -w '%{http_code}')"
+    curl_exit=$?
+    if [ "$curl_exit" -ne 0 ]; then
+        [ "$http_code" = 404 ] && log_no_such_version
+        install_failed "INSTALLER: failed to download installer (curl exit code $curl_exit, HTTP status ${http_code:-none})"
+        return 1
+    fi
     # Backblaze 10.x ships an MSI whose WiX OS-version action rejects Wine
     # (GetVersionEx reports Windows 8 to unmanifested processes, and there is no
     # way to manifest the builtin msiexec). The installer is just a CAB wrapper,
@@ -252,8 +314,18 @@ fetch_and_install() {
 
     src_dir="$(dirname "$(find "$extract_dir" -iname 'bzdoinstall.exe' | head -1)")"
     if [ ! -f "$src_dir/bzdoinstall.exe" ]; then
-        handle_error "INSTALLER: bzdoinstall.exe not found after extracting install_backblaze.exe"
-        return
+        # Backblaze answers for a version it does not have with a web page, not
+        # a 404, so the file is what shows it. A Windows program starts with MZ.
+        [ "$(head -c 2 install_backblaze.exe | tr -d '\0')" = MZ ] || log_no_such_version
+        install_failed "INSTALLER: bzdoinstall.exe not found after extracting install_backblaze.exe"
+        return 1
+    fi
+
+    # A run asked for from the web page is only for a client nobody has signed in
+    # to, and the download took a while.
+    if [ -n "${app_started:-}" ] && ! install_unfinished; then
+        log_message "INSTALLER: the client has been signed in since, so it is left as it is"
+        return 1
     fi
 
     # Place the program files into the install directory. bzdoinstall.exe does
@@ -267,14 +339,27 @@ fetch_and_install() {
     # sign-in in the GUI (sign in via the web UI). On later runs it detects the
     # existing account and finalises (registers and starts bzserv).
     log_message "INSTALLER: launching bzdoinstall.exe"
-    cd "$src_dir" || handle_error "INSTALLER: can't navigate to $src_dir"
-    wine bzdoinstall.exe -doinstall "$(winepath -w "$src_dir")"
+    cd "$src_dir" || { install_failed "INSTALLER: can't navigate to $src_dir"; return 1; }
+    # Through installer-redraw.exe, which has it draw its first screen again after
+    # Wine has wiped it (build/installer-redraw.c), and returns its exit code.
+    wine /usr/local/lib/installer-redraw.exe bzdoinstall.exe -doinstall "$(winepath -w "$src_dir")"
     install_exit=$?
     log_message "INSTALLER: bzdoinstall.exe exited with code $install_exit"
+    # A request made while this was still downloading has had its answer.
+    rm -f "$installer_request"
     if [ ! -f "$bb_dir/bzbui.exe" ]; then
-        handle_error "INSTALLER: bzbui.exe missing after install (bzdoinstall exit code: $install_exit)"
+        install_failed "INSTALLER: bzbui.exe missing after install (bzdoinstall exit code: $install_exit)"
+        return 1
     fi
+    return 0
+}
 
+log_no_such_version() {
+    if [ -n "${BACKBLAZE_VERSION:-}" ]; then
+        log_message "INSTALLER: Backblaze sent no installer for BACKBLAZE_VERSION=${BACKBLAZE_VERSION}. Check that the version number exists"
+    else
+        log_message "INSTALLER: Backblaze's download address did not return an installer"
+    fi
 }
 
 # Backblaze's bzbui.exe references its high-DPI skin assets with hyphenated names
@@ -364,7 +449,16 @@ ensure_bzserv() {
     fi
 }
 
+# Before the first sign-in there is no service to start, so the watch waits for
+# one. Trying anyway put a failure in the logs every five minutes for ever.
+# The account can be on the disk while the installer still works. One that the web
+# page asked for runs beside this watch, so its end is waited for as well: the
+# installer sets the service up, and starting it here would get in its way.
 watch_bzserv() {
+    if install_unfinished; then
+        log_message "SERVICE: the client is not signed in yet - bzserv is started once it is"
+        while install_unfinished || [ -n "$(program_pids bzdoinstall.exe)" ]; do sleep 60; done
+    fi
     ensure_bzserv
     while true; do
         sleep 300
@@ -380,20 +474,156 @@ watch_bzserv() {
     done
 }
 
-start_app() {
+# The processes that run the program $1, by the first word of their command line,
+# which Wine writes as a Unix path or a Windows one. Others only name it among
+# their arguments: installer-redraw.exe, and the find and grep in here.
+# Always run as $(program_pids x), so only that is left out of the trace.
+program_pids() {
+    { set +x; } 2>/dev/null
+    for _c in /proc/[0-9]*/cmdline; do
+        _p=""
+        { IFS= read -r -d '' _p < "$_c"; } 2>/dev/null
+        _p="${_p##*/}"
+        [ "${_p##*\\}" = "$1" ] || continue
+        _c="${_c%/cmdline}"
+        echo "${_c##*/}"
+    done
+}
+
+# Stops bzbui.exe and nothing else. The service, bzserv, and wineserver stay up.
+# Returns 1 if it is still there after fifteen seconds.
+stop_client() {
+    for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        _pids="$(program_pids bzbui.exe)"
+        [ -n "$_pids" ] || return 0
+        case "$_try" in
+            1)  kill $_pids 2>/dev/null ;;
+            11) kill -9 $_pids 2>/dev/null ;;
+        esac
+        sleep 1
+    done
+    [ -z "$(program_pids bzbui.exe)" ]
+}
+
+launch_client() {
     create_skin_aliases
     log_message "STARTAPP: Starting Backblaze version $(cat "$local_version_file")"
     wine "${WINEPREFIX}drive_c/Program Files/Backblaze/bzbui.exe" -noquiet &
+    # set -C makes a new file and never writes through a link.
+    ( set -C; : > "$client_launched" ) 2>/dev/null
+}
+
+# The first call starts the client, the service watch and the loop that waits for
+# requests, and never returns, because the container stops when this script ends.
+# The loop runs in the background for the same reason: bash ends a script that
+# cannot start a process, and that must not stop the container and its backup.
+# handle_error calls this too, also from an install that the loop runs later. All
+# of it is there by then, so that call does nothing and the loop carries on.
+start_app() {
+    [ -z "${app_started:-}" ] || return 0
+    app_started=1
+    launch_client
     watch_bzserv &
+    serve_requests &
     sleep infinity
 }
 
-if [ -f "${WINEPREFIX}drive_c/Program Files/Backblaze/bzbui.exe" ]; then
+# Takes the page's request, if there is one. Only a plain file of this user's
+# counts, and a link is removed without a look at what it points to. One that
+# cannot be removed is not acted on, or it would be acted on for ever.
+take_request() {
+    [ -e "$installer_request" ] || [ -L "$installer_request" ] || return 1
+    _ours=0
+    [ -f "$installer_request" ] && [ ! -L "$installer_request" ] && [ -O "$installer_request" ] && _ours=1
+    rm -f "$installer_request" 2>/dev/null || return 1
+    [ "$_ours" = 1 ]
+}
+
+# Waits five seconds without starting a process, because the first loop below does
+# it for as long as the container runs. It reads from a pipe that this shell holds open
+# at both ends, so nothing ever comes and it never closes. The pipe is made once.
+# If that fails, sleep does the waiting. Returns more than 0 only if that failed too.
+nap() {
+    [ -n "${_pipe:-}" ] || { exec {_pipe}<> <(:); } 2>/dev/null
+    read -r -t 5 -u "${_pipe:-}" 2>/dev/null
+    [ $? -gt 128 ] || sleep 5
+}
+
+# The script is traced into the container log, which these two loops would fill,
+# so the trace is off while they wait. This one ends if it cannot wait, rather than
+# go round without a pause.
+serve_requests() {
+    { set +x; } 2>/dev/null
+    while nap; do
+        if take_request; then
+            set -x
+            run_installer_again
+            { set +x; } 2>/dev/null
+        fi
+    done
+}
+
+# Waits $1 seconds before the next try, or until the page asks for it.
+wait_for_retry() {
+    { set +x; } 2>/dev/null
+    _left="$1"
+    while [ "$_left" -gt 0 ]; do
+        if take_request; then
+            log_message "INSTALLER: asked from the web page to try again now"
+            break
+        fi
+        nap
+        _left=$((_left - 5))
+    done
+    set -x
+}
+
+# For a client whose installer was closed before the sign-in. A signed-in client
+# is never touched. The page has looked already, but that was a moment ago, so
+# all of it is looked at again here.
+run_installer_again() {
+    if ! install_unfinished; then
+        log_message "INSTALLER: asked to run again, but the client is signed in, so nothing was done"
+        return
+    fi
+    if [ -n "$(program_pids bzdoinstall.exe)" ]; then
+        log_message "INSTALLER: asked to run again, but it is already open, so nothing was done"
+        return
+    fi
+    log_message "INSTALLER: asked from the web page to run again"
+    rm -f "$client_launched"
+    if stop_client; then
+        fetch_and_install || ! install_unfinished ||
+            log_message "INSTALLER: the installer did not run. Ask for it again on the Tools tab, or restart the container"
+        launch_client
+    else
+        # A second client beside it would only add to the trouble.
+        log_message "INSTALLER: the Backblaze window did not close, so the installer was not run. Restart the container"
+        ( set -C; : > "$client_launched" ) 2>/dev/null
+    fi
+}
+
+# Whether the last install stopped before the account sign-in was finished.
+# fetch_and_install puts the program files in place before bzdoinstall.exe
+# asks for the account, so bzbui.exe is there either way. A finished install
+# also has bzinfo.xml, which holds the account, and a version file. With
+# neither, the client opens a control panel without an account and never asks
+# for one. Both have to be missing: if only one is, this was a working install,
+# and it is left alone.
+install_unfinished() {
+    [ ! -e "$account_file" ] && [ ! -e "$local_version_file" ]
+}
+
+client_usable() {
+    [ -f "${WINEPREFIX}drive_c/Program Files/Backblaze/bzbui.exe" ] && ! install_unfinished
+}
+
+if client_usable; then
     check_url_validity() {
         url="$1"
-        if http_code=$(curl -s -o /dev/null -w "%{http_code}" "$url"); then
+        if http_code=$(bounded_curl -s -o /dev/null -w "%{http_code}" "$url"); then
             if [ "$http_code" -eq 200 ]; then
-                content_type=$(curl -s -I "$url" | grep -i content-type | cut -d ':' -f2)
+                content_type=$(bounded_curl -s -I "$url" | grep -i content-type | cut -d ':' -f2)
                 if echo "$content_type" | grep -q "xml"; then
                     return 0 # Valid XML content found
                 fi
@@ -457,7 +687,7 @@ if [ -f "${WINEPREFIX}drive_c/Program Files/Backblaze/bzbui.exe" ]; then
 
             for url in $urls; do
                 if check_url_validity "$url"; then
-                    xml_content=$(curl -s "$url") || handle_error "UPDATER: Failed to fetch XML content"
+                    xml_content=$(bounded_curl -s "$url") || handle_error "UPDATER: Failed to fetch XML content"
                     xml_version=$(echo "$xml_content" | grep -o '<update win32_version="[0-9.]*"' | cut -d'"' -f2)
                     local_version=$(cat "$local_version_file") || handle_error "UPDATER: Failed to read local version from $local_version_file"
                     log_message "UPDATER: Installed Version=$local_version"
@@ -482,7 +712,17 @@ if [ -f "${WINEPREFIX}drive_c/Program Files/Backblaze/bzbui.exe" ]; then
         log_message "UPDATER: FORCE_LATEST_UPDATE=false, keeping the installed version without checking for updates"
         start_app
     fi
-else # Client currently not installed
-    fetch_and_install &&
+else # Client not installed, or its sign-in never finished
+    [ -f "${WINEPREFIX}drive_c/Program Files/Backblaze/bzbui.exe" ] &&
+        log_message "INSTALLER: the last install stopped before the sign-in was finished - running the installer again"
+    # There is no client to fall back on, so keep trying. Exiting instead would
+    # stop a container that has no restart policy for good.
+    retry_delay=30
+    until fetch_and_install; do
+        log_message "INSTALLER: Backblaze is not installed - trying again in ${retry_delay} seconds"
+        wait_for_retry "$retry_delay"
+        retry_delay=$((retry_delay * 2))
+        [ "$retry_delay" -gt 300 ] && retry_delay=300
+    done
     start_app
 fi

@@ -16,9 +16,9 @@ open port.
 Standalone, for testing:
     python3 bb-monitor-web --host 127.0.0.1 --port 8099
 """
-import argparse, json, os, re, socket, sys, threading, time
+import argparse, json, os, re, socket, sys, threading, time, traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 # ---- shared data layer ----------------------------------------------------
 # Everything that reads /proc, the cgroups and Backblaze's files lives in
@@ -34,6 +34,7 @@ import bbdata
 import bbdismiss
 import bbdoctor
 import bbexclude
+import bbinstaller
 import bbmounts
 import bbwine
 import bbrecover
@@ -183,6 +184,9 @@ WARNING_KINDS = (
                   "after it are not backed up. bb-doctor names the directories.", "scanstop", False),
     ("stale",     "No completed backup",
                   "No pass has completed within the limit set in the client's settings.", "stale", False),
+    ("noupload",  "Nothing uploaded for three hours",
+                  "Files are waiting and the backup is not paused or scanning, but nothing has been sent.",
+                  "noupload", False),
     ("skipped",   "Files skipped", "The client has given up on files.", "skipped", False),
     ("filecheck", "Failed file check", "The client's file check found a problem.", None, False),
     ("licence",   "Licence",
@@ -193,6 +197,9 @@ WARNING_KINDS = (
                   "A drive is ticked in the client but excluded entirely. One warning per drive.", None, False),
 )
 CRITICAL = frozenset(k for k, _, _, _, c in WARNING_KINDS if c)
+# The kinds the health list can hold. A selection warning is raised per drive
+# and travels under the client reading, so it is never in that list.
+HEALTH_KINDS = tuple(k for k, _, _, _, _ in WARNING_KINDS if k != "selection")
 
 
 def warning_kinds():
@@ -243,11 +250,33 @@ def client_health(pairs):
     return out
 
 
-def health_entries(pairs):
+def fresh_dismissals(snap):
+    """The snapshot with its dismissed and hidden flags read from the store now.
+
+    The collector works them out once a poll, so a page that asked again right
+    after a dismissal was told the warning still stood, and drew it back.
+    """
+    done, hid = bbdismiss.keys(), bbdismiss.hidden()
+    out = dict(snap)
+    if out.get("health"):
+        out["health"] = [dict(h, dismissed=(h["key"] in done or h["kind"] in hid) and not h["critical"],
+                              hidden=h["kind"] in hid and not h["critical"])
+                         for h in out["health"]]
+    client = out.get("client")
+    if client and client.get("selection_notices"):
+        off = "selection" in hid
+        out["client"] = dict(client, selection_notices=[
+            dict(n, dismissed=off or n["key"] in done, hidden=off)
+            for n in client["selection_notices"]])
+    return out
+
+
+def health_entries(pairs, since=None):
     """The health list as both the page and the API carry it.
 
     The key is the kind, because a health warning is raised once for the whole
-    container. There is one freeze and one licence. Only the selection warnings
+    container. There is one freeze and one licence. The one for no uploads has
+    `since` in its key as well: see bbdismiss.health_key(). Only the selection warnings
     need a subject in the key, and they travel separately, under the client
     reading, because that is where the drive they name already is.
     """
@@ -256,11 +285,14 @@ def health_entries(pairs):
     # A critical kind reads as not dismissed whatever the store says. The
     # dismiss route refuses it now, and a record from before it did must not
     # keep a freeze off the page.
-    return [{"kind": k, "text": t, "key": k,
-             "dismissed": k in done and k not in CRITICAL,
-             "hidden": k in hid and k not in CRITICAL,
-             "critical": k in CRITICAL}
-            for k, t in client_health(pairs)]
+    out = []
+    for k, t in client_health(pairs):
+        key = bbdismiss.health_key(k, since)
+        out.append({"kind": k, "text": t, "key": key,
+                    "dismissed": (key in done or k in hid) and k not in CRITICAL,
+                    "hidden": k in hid and k not in CRITICAL,
+                    "critical": k in CRITICAL})
+    return out
 
 
 def strip_client_dirs(client):
@@ -281,6 +313,7 @@ def strip_client_dirs(client):
 # ---- JSON snapshot builder ------------------------------------------------
 def snapshot_to_json(d):
     r = d["rate"]
+    mbit = r * 1048576 * 8 / 1e6
     mem = d["mem"]
     swap = d["swap"]
     lat_ms, lat_host, lat_note = _upload_rtt()
@@ -298,6 +331,7 @@ def snapshot_to_json(d):
     return {
         "ok": True,
         "clock": time.strftime("%H:%M:%S"),
+        "setup": d.get("setup"),
         "threads": d["threads"],
         "state": d["state"],
         "rate_mb": round(r, 3),
@@ -305,7 +339,8 @@ def snapshot_to_json(d):
         # SI megabits, from the bytes/s figure, because that is the unit a line
         # speed is sold in and it is what summary_text and the timeline use.
         # r is MiB/s, so multiplying it by 8 was 5% high against both of them.
-        "rate_mbit_str": "~%d Mbit/s" % (r * 1048576 * 8 / 1e6),
+        # One decimal on a slow line, where a whole number read 0 for 0.9.
+        "rate_mbit_str": ("~%.1f Mbit/s" if mbit < 9.95 else "~%.0f Mbit/s") % mbit,
         "chunks": d["chunks"],
         "session_str": human(d["sess"]),
         "mem": {"used_str": human(mem[0]), "total_str": human(mem[1]), "pct": round(mem[2], 1),
@@ -341,7 +376,7 @@ def snapshot_to_json(d):
                    "size_str": human(d["scan"]["bytes"]) if d["scan"]["bytes"] else None}
                   if d.get("scan") else None),
         "perf": d.get("perf"),
-        "health": health_entries(d.get("health")),
+        "health": health_entries(d.get("health"), d.get("noupload_since")),
         "upload_success": d.get("upload_success"),
         # Raw counts, not a drawn chart. The page scales the bars to its
         # tallest day, and the day strings are already display-ready.
@@ -376,6 +411,7 @@ def snapshot_to_json(d):
         "inherit": d.get("inherit"),
         "milestones": d.get("milestones"),
         "progress_history": d.get("progress_history"),
+        "uploaded": uploaded_words(d.get("uploaded")),
         "compress_saved": human(d["compress_saved"]) if d.get("compress_saved") else None,
         # Which drive is holding the backup up, and how big what is left is
         # against what has gone. Both come from files already read.
@@ -414,6 +450,23 @@ def snapshot_to_json(d):
         "about": ABOUT,
     }
 
+
+
+def uploaded_words(u):
+    """The uploads by day as the pages show them, newest first, or None."""
+    if not u:
+        return None
+
+    def size(n):
+        return human(n) if n is not None else None
+    rows = []
+    for i, r in enumerate(reversed(u["days"])):
+        label = ("Today", "Yesterday")[i] if i < 2 else \
+            time.strftime("%a %d %b", time.strptime(r["day"], "%Y%m%d"))
+        rows.append({"label": label, "size_str": size(r["bytes"]), "partial": r["partial"]})
+    return {"days": rows, "total_str": size(u["total_bytes"]), "average_str": size(u["average_bytes"]),
+            "average_days": u["average_days"], "catching_up": u["catching_up"],
+            "last_str": eta_str(max(1, time.time() - u["last_at"])) if u["last_at"] else None}
 
 
 # The palettes, once, spliced into every page at import time so a theme chosen
@@ -566,12 +619,132 @@ LOOK_CSS = """  body{font-family:"Clear Sans",ui-sans-serif,system-ui,-apple-sys
   @media (min-width:561px){ th,td{padding:8px 10px;} }
 """
 
+# The container's clock, for the two pages that speak of quiet hours. The windows
+# run in the container's time zone. A browser knows its own zone and not that
+# one, so it prints the times the server has already written out, and draws this
+# clock from the server's reading and offset. Between readings it counts with a
+# timer that does not move when somebody corrects the computer's clock.
+QUIET_CLOCK_JS = """var CLOCK = null, CLOCK_READ = 0;
+function seconds(){ return (window.performance && performance.now ? performance.now() : Date.now()) / 1000; }
+function setClock(c){ if(c){ CLOCK = c; CLOCK_READ = seconds(); } }
+function two(n){ return (n < 10 ? '0' : '') + n; }
+function offsetText(o){
+  var m = Math.round(Math.abs(o) / 60);
+  return 'UTC' + (o < 0 ? '-' : '+') + Math.floor(m / 60) + (m % 60 ? ':' + two(m % 60) : '');
+}
+function clockText(c, passed){
+  var d = new Date((c.now + passed + c.utc_offset) * 1000);
+  return 'Container time: ' + two(d.getUTCHours()) + ':' + two(d.getUTCMinutes()) +
+         ' (' + (c.zone === 'UTC' ? '' : c.zone + ', ') + offsetText(c.utc_offset) + ')';
+}
+function browserOffset(c){ return -new Date(c.now * 1000).getTimezoneOffset() * 60; }
+function clockDiffers(c){ return !!c && browserOffset(c) !== c.utc_offset; }
+function drawClock(){
+  if(!CLOCK) return;
+  document.getElementById('quiet-clock').textContent = clockText(CLOCK, seconds() - CLOCK_READ);
+  var note = document.getElementById('quiet-zone');
+  note.hidden = !clockDiffers(CLOCK);
+  if(!note.hidden) note.textContent = 'This browser is at ' + offsetText(browserOffset(CLOCK)) +
+    '. The TZ variable sets the time zone of the container.';
+}
+setInterval(drawClock, 1000);
+"""
+
+# A pause until a chosen time, and skipping a window, on the Settings and Status
+# tabs alike. None of it is inside a part that a poll draws again, so a time half
+# typed stays put. The page it is on provides quietChanged(), which is given the
+# answer to a request. postOnce() is its own because the pages' post() functions
+# do not all give a refusal back in the same way.
+QUIET_ONCE_HTML = """
+  <p class="dim" id="quiet-clock" style="margin:8px 0 0"></p>
+  <p class="dim" id="quiet-zone" style="margin:0" hidden></p>
+  <p id="once-state" aria-live="polite" style="margin:8px 0 0" hidden></p>
+  <div class="once">
+    <button class="ghost" id="once-undo-pause" hidden>Undo pause</button>
+    <button class="ghost" id="once-undo-skip" hidden>Undo skip</button>
+    <button class="ghost" id="once-skip" hidden>Skip the next window</button>
+  </div>
+  <div class="once">
+    <button class="ghost" id="once-1h">Pause for 1 hour</button>
+    <button class="ghost" id="once-4h">Pause for 4 hours</button>
+    <button class="ghost" id="once-morning">Pause until 07:00</button>
+  </div>
+  <div class="once">
+    <label for="once-at">Pause until (container time)</label>
+    <input type="time" id="once-at">
+    <button class="ghost" id="once-set">Pause</button>
+    <span class="dim" id="once-msg" role="status"></span>
+  </div>
+  <div id="once-err" class="err" role="alert" hidden></div>
+"""
+QUIET_ONCE_CSS = """  .once{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0;}
+  .once label{margin:0;font-size:13px;}
+  .once button[hidden]{display:none;}
+"""
+QUIET_ONCE_JS = """function onceText(st){
+  var out = [];
+  if(st.pause_until){
+    out.push('One-off pause until ' + st.pause_until_str + '.');
+    if(st.waiting) out.push('It starts once the client is running and signed in.');
+    else if(st.settling) out.push('It starts within two minutes, once the last request has been carried out.');
+    if(st.pause_into_window) out.push('Quiet hours cover that time, so the backup stays paused' +
+                                      (st.resumes_str ? ' until ' + st.resumes_str : '') + '.');
+  }
+  (st.skips || []).forEach(function(s){
+    out.push('Skipping the window ' + s.text + '.');
+    if(s.beside) out.push('The window ' + s.beside + ' covers some of the same time and is not skipped.');
+  });
+  return out.join(' ');
+}
+var SKIP_TEXT = {next: 'Skip the next window', 'this': 'Skip the rest of this window', other: 'Skip that window too'};
+function renderOnce(st, clock){
+  setClock(clock); drawClock();
+  var line = document.getElementById('once-state'), text = onceText(st), skip = document.getElementById('once-skip');
+  // Written only when it has changed, or a screen reader would read it out at every poll.
+  if(line.textContent !== text) line.textContent = text;
+  line.hidden = !text;
+  document.getElementById('once-undo-pause').hidden = !st.pause_until;
+  document.getElementById('once-undo-skip').hidden = !(st.skips || []).length;
+  skip.hidden = !st.can_skip;
+  if(st.can_skip) skip.textContent = SKIP_TEXT[st.can_skip];
+  document.getElementById('once-morning').textContent = 'Pause until 07:00 ' + (st.morning || '');
+}
+var ONCE_BUSY = false;
+function postOnce(path, body){
+  return fetch(path, {method:'POST', cache:'no-store',
+    headers:{'Content-Type':'application/json','X-Requested-With':'bb64'},
+    body: JSON.stringify(body||{})}).then(function(r){
+      return r.json().then(function(j){ return {ok:r.ok, body:j}; }); });
+}
+function askOnce(what, body){
+  if(ONCE_BUSY) return;
+  var err = document.getElementById('once-err'), msg = document.getElementById('once-msg');
+  function failed(why){ ONCE_BUSY = false; err.textContent = why; err.hidden = false; }
+  ONCE_BUSY = true; err.hidden = true; msg.textContent = '';
+  postOnce('manage/quiet/' + what, body).then(function(res){
+    if(!res.ok){ failed(res.body.error || 'That could not be done.'); return; }
+    ONCE_BUSY = false;
+    msg.textContent = res.body.note || '';
+    quietChanged(res.body);
+  }).catch(function(){ failed('The container did not answer.'); });
+}
+[['once-1h', 'pause', {hours: 1}], ['once-4h', 'pause', {hours: 4}], ['once-morning', 'pause', {at: '07:00'}],
+ ['once-skip', 'skip', {}], ['once-undo-pause', 'undo', {what: 'pause'}], ['once-undo-skip', 'undo', {what: 'skip'}]
+].forEach(function(b){
+  document.getElementById(b[0]).addEventListener('click', function(){ askOnce(b[1], b[2]); });
+});
+document.getElementById('once-set').addEventListener('click', function(){
+  // Read by the server as the container's time, so it is sent as it was typed.
+  askOnce('pause', {at: document.getElementById('once-at').value});
+});
+"""
+
 # The key management page, framed by the API tab in the shell. Served from
 # /apikeys, which is reached as /monitor/apikeys and so sits behind the same
 # auth_request as the dashboard. Creating a key must never be reachable from the
 # exempted /api/v1/ path, which is why the management calls live under /manage/.
 KEYS_HTML = """<!doctype html>
-<html><head><meta charset="utf-8">
+<html lang="en-GB"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Backblaze 64 API</title>
 <style>
@@ -654,6 +827,11 @@ KEYS_HTML = """<!doctype html>
     background:var(--bg);}
   .secret code{display:block;word-break:break-all;font-size:13px;margin:8px 0;
     color:var(--good);}
+  /* A long line scrolls inside its own box. Wrapped, a line of YAML would look
+     like two. */
+  .snip textarea{display:block;width:100%;white-space:pre;overflow:auto;resize:vertical;margin:0 0 6px;
+    font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;padding:6px 8px;border-radius:4px;
+    border:1px solid var(--border);background:var(--panel);color:var(--text);}
   .err{color:var(--bad);margin-top:8px;}
   @media (max-width:560px){ table,thead,tbody,tr,th,td{display:block;}
     thead{display:none;} tr{border-bottom:1px solid var(--border);padding:6px 0;}
@@ -695,6 +873,7 @@ port at <code>/api/v1/status</code> and takes a key instead of the web login.</p
     <strong>Copy this now.</strong> You will not see it again.
     <code id="secret"></code>
     <button class="ghost" id="copy">Copy</button>
+    <div id="snippets"></div>
   </div>
 </div>
 
@@ -808,6 +987,92 @@ function load(){
   return fetch('manage/keys', {cache:'no-store'}).then(function(r){ return r.json(); })
     .then(render);
 }
+// Blocks to paste, with this page's address and the new key filled in. They are
+// made here in the browser, so the key is not sent anywhere again, and they go
+// when the key does. docs/api-v1.md shows the same three.
+function snippets(loc, key){
+  var tls = loc.protocol === 'https:';
+  // The API is beside /monitor/, wherever a reverse proxy has put that.
+  var at = /^(.*)\\/monitor\\//.exec(loc.pathname || '');
+  var path = (at ? at[1] : '') + '/api/v1/', url = loc.protocol + '//' + loc.host + path;
+  var pick = function(lines){ return lines.filter(function(l){ return l !== null; }).join('\\n') + '\\n'; };
+  // No quote marks in this comment: some shells read a pasted one as a command.
+  var curl = pick([
+    tls ? '# -k accepts a self-signed certificate, which this container makes for itself. Leave it out if yours is trusted.' : null,
+    'curl ' + (tls ? '-k ' : '') + '-H "Authorization: Bearer ' + key + '" "' + url + 'status"']);
+  // Every number can be missing: before the first reading there is no backup
+  // object at all. A sensor with a unit accepts only numbers, so without one it
+  // is shown as unavailable.
+  var backup = "{% set b = value_json.backup | default({}, true) %}";
+  var sensor = function(id, name, value, has, unit, cls){
+    return ['      - name: "Backblaze ' + name + '"', '        unique_id: backblaze_' + id,
+            '        value_template: "' + value + '"',
+            has ? '        availability: "' + has + '"' : null,
+            unit ? '        unit_of_measurement: "' + unit + '"' : null,
+            cls ? '        device_class: ' + cls : null,
+            unit ? '        state_class: measurement' : null];
+  };
+  var ha = pick([
+    '# For configuration.yaml. If it has a rest: section already, add the list item to that one.',
+    'rest:',
+    '  - resource: "' + url + 'status?fields=state,backup,rate_bytes_per_sec"',
+    '    scan_interval: 60',
+    tls ? '    # Accepts the self-signed certificate. Leave it out if yours is trusted.' : null,
+    tls ? '    verify_ssl: false' : null,
+    '    headers:',
+    '      Authorization: "Bearer ' + key + '"',
+    '    sensor:'].concat(
+    sensor('state', 'state', "{{ value_json.state | default('unknown', true) }}"),
+    sensor('percent', 'backed up', backup + '{{ b.pct }}', backup + '{{ b.pct is number }}', '%'),
+    sensor('rate', 'upload rate', '{{ value_json.rate_bytes_per_sec }}', '{{ value_json.rate_bytes_per_sec is number }}', 'B/s', 'data_rate'),
+    sensor('remaining', 'remaining',
+           backup + '{{ [b.total_bytes - b.done_bytes, 0] | max if b.total_bytes is number and b.done_bytes is number else none }}',
+           backup + '{{ b.total_bytes is number and b.done_bytes is number }}', 'B', 'data_size'),
+    sensor('files_remaining', 'files remaining', backup + '{{ b.remaining_files }}', backup + '{{ b.remaining_files is number }}', 'files')));
+  var prom = pick([
+    '# For prometheus.yml. If it has scrape_configs: already, add the list item to that one.',
+    'scrape_configs:',
+    '  - job_name: backblaze',
+    '    scheme: ' + (tls ? 'https' : 'http'),
+    '    metrics_path: "' + path + 'metrics"',
+    '    authorization:',
+    '      type: Bearer',
+    '      credentials: "' + key + '"',
+    tls ? '    tls_config:' : null,
+    tls ? '      # Accepts the self-signed certificate. Leave it out if yours is trusted.' : null,
+    tls ? '      insecure_skip_verify: true' : null,
+    '    static_configs:',
+    '      - targets: ["' + loc.host + '"]']);
+  return [['curl', 'curl', curl], ['ha', 'Home Assistant sensors', ha], ['prometheus', 'Prometheus scrape job', prom]];
+}
+function showSnippets(rec, key){
+  var box = document.getElementById('snippets');
+  box.innerHTML = '';                 // the last key's, whatever the new one holds
+  // All three read the status, so a key that cannot would get a 401 from each.
+  if((rec.scopes || []).indexOf('read') < 0) return;
+  var list = snippets(location, key);
+  box.innerHTML = '<h3>Ready-made examples</h3><p class="dim">With this address and key filled in. They go when you leave this page.' +
+    (location.protocol === 'https:' ? '' : ' This page is on plain http, so the key travels unencrypted.') + '</p>' +
+    list.map(function(x){
+      return '<div class="snip"><label for="snip-' + esc(x[0]) + '">' + esc(x[1]) + '</label>' +
+        '<textarea id="snip-' + esc(x[0]) + '" readonly spellcheck="false" autocomplete="off" rows="' + Math.min(14, x[2].split('\\n').length) + '"></textarea>' +
+        '<div class="row"><button class="ghost" data-snip="snip-' + esc(x[0]) + '" aria-label="Copy ' + esc(x[1]) + '">Copy</button>' +
+        '<span class="dim" role="status"></span></div></div>';
+    }).join('');
+  list.forEach(function(x){ document.getElementById('snip-' + x[0]).value = x[2]; });
+}
+function copySnippet(btn){
+  var box = document.getElementById(btn.getAttribute('data-snip')), said = btn.nextElementSibling;
+  // Over plain http there is no clipboard, and prompt() joins the lines into
+  // one, which breaks the YAML. So the text is selected for copying by hand.
+  function byHand(){ box.focus(); box.select(); said.textContent = 'Selected. Press Ctrl+C or Cmd+C to copy it.'; }
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(box.value).then(function(){ said.textContent = 'Copied.'; }, byHand);
+  } else { byHand(); }
+}
+document.getElementById('snippets').addEventListener('click', function(e){
+  if(e.target.getAttribute && e.target.getAttribute('data-snip')) copySnippet(e.target);
+});
 document.getElementById('create').addEventListener('click', function(){
   var label = document.getElementById('label').value.trim();
   var scopes = [].slice.call(document.querySelectorAll('#scopes .perm:checked'))
@@ -820,6 +1085,7 @@ document.getElementById('create').addEventListener('click', function(){
     if(!res.ok){ err.textContent = res.body.error || 'Could not create the key.';
                  err.hidden = false; return; }
     document.getElementById('secret').textContent = res.body.secret;
+    showSnippets(res.body.key, res.body.secret);
     document.getElementById('secretbox').hidden = false;
     document.getElementById('label').value = '';
     document.getElementById('expiry').value = '';
@@ -827,9 +1093,12 @@ document.getElementById('create').addEventListener('click', function(){
   });
 });
 document.getElementById('copy').addEventListener('click', function(){
-  var t = document.getElementById('secret').textContent;
-  if(navigator.clipboard) navigator.clipboard.writeText(t);
-  this.textContent = 'Copied';
+  var btn = this, t = document.getElementById('secret').textContent;
+  function done(){ btn.textContent = 'Copied'; setTimeout(function(){ btn.textContent = 'Copy'; }, 1200); }
+  // A browser offers no clipboard to a page served over plain http, and the key
+  // is shown only once, so it says Copied only when the key was copied.
+  if(navigator.clipboard && navigator.clipboard.writeText){ navigator.clipboard.writeText(t).then(done, function(){ prompt('Copy this:', t); }); }
+  else { prompt('Copy this:', t); }
 });
 document.getElementById('rows').addEventListener('click', function(e){
   // The click may land on the icon inside the button, so find the button.
@@ -876,7 +1145,7 @@ load();
 # as /monitor/settings, behind the same login as everything else here, because
 # tokens are entered on this page.
 SETTINGS_HTML = """<!doctype html>
-<html><head><meta charset="utf-8">
+<html lang="en-GB"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Backblaze 64 Settings</title>
 <style>
@@ -940,12 +1209,14 @@ SETTINGS_HTML = """<!doctype html>
   .cs-msg.good{color:var(--good);}
   .days{display:flex;gap:6px;flex-wrap:wrap;}
   .days label{display:inline-flex;gap:4px;align-items:center;font-size:12px;margin:0;}
+  /* The browser draws the clock and the arrows in these boxes, for a white page
+     unless it is told the box is dark. Every theme is dark. */
   input[type=time],input[type=number]{padding:6px 8px;border-radius:4px;border:1px solid var(--border);
-    background:var(--bg);color:var(--text);font:inherit;}
+    background:var(--bg);color:var(--text);font:inherit;color-scheme:dark;}
   .ev label{display:flex;gap:8px;align-items:flex-start;margin:0 0 8px;font-size:13px;}
   @media (min-width:720px){ .ep{grid-template-columns:1.2fr .8fr 2fr .8fr 1fr 1.2fr auto;align-items:end;} }
   label{display:block;margin:10px 0 4px;font-size:13px;}
-  input[type=text]{width:100%;max-width:340px;padding:6px 8px;border-radius:4px;
+  input[type=text],input[type=password]{width:100%;max-width:340px;padding:6px 8px;border-radius:4px;
     border:1px solid var(--border);background:var(--bg);color:var(--text);font:inherit;}
   select{padding:6px 8px;border-radius:4px;border:1px solid var(--border);
     background:var(--bg);color:var(--text);font:inherit;}
@@ -971,6 +1242,11 @@ SETTINGS_HTML = """<!doctype html>
   .secret code{display:block;word-break:break-all;font-size:13px;margin:8px 0;
     color:var(--good);}
   .err{color:var(--bad);margin-top:8px;}
+  /* What an import would do, a section at a time. A path or a label can be one
+     long word, so it breaks anywhere rather than widening the page. */
+  .xf{padding:10px 0;border-bottom:1px solid var(--border);overflow-wrap:anywhere;}
+  .xf label{display:flex;gap:8px;align-items:flex-start;margin:0;}
+  .xf ul{margin:4px 0 0;padding-left:40px;font-size:13px;}
   /* The import result, in the same box the Status tab uses for a notice, on
      the page background so it has an edge inside the panel. */
   .notice{border:1px solid var(--dim);border-left:4px solid var(--dim);background:var(--bg);
@@ -986,7 +1262,7 @@ SETTINGS_HTML = """<!doctype html>
        cells read as four unrelated lines. */
     #kinds tr{display:flex;flex-wrap:wrap;gap:4px 16px;align-items:center;padding:8px 0;}
     #kinds td{padding:0;} #kinds td.label{flex:1 0 100%;} #kinds td:empty{display:none;} }
-""" + LOOK_CSS + """</style></head><body>
+""" + QUIET_ONCE_CSS + LOOK_CSS + """</style></head><body>
 
 <h1>Settings</h1>
 
@@ -1079,7 +1355,7 @@ SETTINGS_HTML = """<!doctype html>
   <label for="exc-ends">Path ends with</label>
   <div class="row"><input type="text" id="exc-ends" placeholder="\\thumbs.db" style="width:22em"></div>
   <label for="exc-c1">Path contains</label>
-  <div class="row"><input type="text" id="exc-c1" placeholder="\\cache\\" style="width:22em"> <span class="dim">and also</span> <input type="text" id="exc-c2" style="width:14em"></div>
+  <div class="row"><input type="text" id="exc-c1" placeholder="\\cache\\" style="width:22em"> <span class="dim">and also</span> <input type="text" id="exc-c2" aria-label="Path also contains" style="width:14em"></div>
   <label for="exc-not">Path does not contain</label>
   <div class="row"><input type="text" id="exc-not" style="width:22em"></div>
   <div class="row" style="margin-top:12px"><button id="exc-save">Add rule</button> <button id="exc-cancel" hidden>Cancel</button><span class="dim" id="exc-msg"></span></div>
@@ -1138,12 +1414,13 @@ SETTINGS_HTML = """<!doctype html>
   <p class="dim">Pause the backup on a schedule. At the start of a window the container asks the client
   to pause, and at the end it starts the backup again. The client's pause lasts about two hours, so
   inside a window the container renews it. If you start the backup yourself during a window, it stays
-  running until that window ends. Times are in the container's time zone.</p>
+  running until that window ends. You can also pause once until a chosen time, or skip one window.
+  Starting the backup yourself ends a one-off pause. Times are in the container's time zone.</p>
   <div class="row">
     <label class="switch"><input type="checkbox" id="quiet-enabled"> <span>Quiet hours enabled</span></label>
     <span class="dim" id="quiet-state"></span>
   </div>
-  <div id="windows"></div>
+""" + QUIET_ONCE_HTML + """  <div id="windows"></div>
   <button class="ghost" id="win-add">Add window</button>
   <div class="row" style="margin-top:12px"><button id="quiet-save">Save quiet hours</button><span class="dim" id="quiet-msg"></span></div>
   <div id="quiet-err" class="err" hidden></div>
@@ -1155,8 +1432,9 @@ SETTINGS_HTML = """<!doctype html>
   events, quiet hours, warning choices and dismissals, and the Backblaze client's settings as
   values. The API keys and the notification endpoints are the secrets. With a passphrase they go
   into the file encrypted. Without one they are left out and the file records which sections are
-  missing. Importing replaces
-  each section the file holds and writes the client settings back through bzcli one at a time.
+  missing. Check a file to see what
+  importing it would change here, with nothing written. Importing replaces each section you leave
+  ticked and writes the client settings back through bzcli one at a time.
   The file carries a version, so a later build can read an older file. It does not carry the
   backup or its identity: the computer id, the drive stamps, the drive selections and the client's
   file lists stay in appdata and on the drives, and moving a backup to another host is still a copy
@@ -1166,7 +1444,9 @@ SETTINGS_HTML = """<!doctype html>
   <div class="row" style="margin-top:12px"><button id="xfer-export">Export settings</button><span class="dim" id="xfer-msg"></span></div>
   <label for="xfer-file" style="margin-top:14px">Import a settings file <span class="dim">(uses the passphrase above if the file has secrets)</span></label>
   <div class="row"><input type="file" id="xfer-file" accept="application/json,.json"></div>
-  <div class="row" style="margin-top:12px"><button id="xfer-import">Import settings</button><span class="dim" id="xfer-imsg"></span></div>
+  <div class="row" style="margin-top:12px"><button id="xfer-check" disabled>Check this file</button><span class="dim" id="xfer-cmsg" role="status"></span></div>
+  <div id="xfer-preview" hidden></div>
+  <div class="row" style="margin-top:12px"><button id="xfer-import" disabled>Import ticked sections</button><span class="dim" id="xfer-imsg" role="status"></span></div>
   <div id="xfer-err" class="err" hidden></div>
   <div id="xfer-report" class="notice n-good" style="margin:12px 0 0" hidden></div>
 </div>
@@ -1228,10 +1508,10 @@ function csControl(s){
       '> <span>' + esc(s.label) + '</span></label>';
   }
   if(s.type === 'int'){
-    return '<input type="number" class="cs-val" value="' + esc(s.value == null ? '' : s.value) + '">' +
+    return '<input type="number" class="cs-val" aria-label="' + esc(s.label) + '" value="' + esc(s.value == null ? '' : s.value) + '">' +
       (s.unit ? ' <span class="dim">' + esc(s.unit) + '</span>' : '');
   }
-  return '<input type="text" class="cs-val" value="' + esc(s.value == null ? '' : s.value) + '">';
+  return '<input type="text" class="cs-val" aria-label="' + esc(s.label) + '" value="' + esc(s.value == null ? '' : s.value) + '">';
 }
 function csRow(s, limits){
   var extra = CS_EXTRA[s.key] || '';
@@ -1252,8 +1532,12 @@ function renderClient(d){
   CLIENT = d;
   var box = document.getElementById('client-settings');
   if(!d.available){
-    box.innerHTML = '<p class="dim">There is no bzcli in this image, so the client cannot be read ' +
-      'or changed from here.</p>';
+    // bzcli comes with the client, so before the first sign-in it is on its way.
+    // Nothing here can hold an edit yet, so it is safe to ask again.
+    box.innerHTML = '<p class="dim">' + (d.signed_in ? 'There is no bzcli in this image, so the client cannot be read ' +
+      'or changed from here.' : "Nobody has signed in to Backblaze yet. The client's settings appear here once it is " +
+      'installed and signed in.') + '</p>';
+    if(!d.signed_in && !CLIENT_RETRY) CLIENT_RETRY = setTimeout(function(){ CLIENT_RETRY = null; loadClient(); }, 15000);
     return;
   }
   var list = d.settings || [];
@@ -1324,9 +1608,11 @@ function epRow(e, i){
     '<label class="f">URL<input type="text" class="ep-url" value="'+esc(e.url||'')+'" placeholder="https://ntfy.sh/your-topic"></label>' +
     '<label class="f">Auth<select class="ep-auth">'+opts(AUTHS, e.auth||'none')+'</select></label>' +
     '<label class="f">User (basic)<input type="text" class="ep-user" value="'+esc(e.user||'')+'"></label>' +
-    '<label class="f">Token or password<input type="password" class="ep-token" value="" placeholder="'+(e.has_token ? 'set, leave blank to keep' : '')+'" autocomplete="new-password"></label>' +
+    '<label class="f">Token or password<input type="password" class="ep-token" value="" placeholder="'+(e.has_token ? 'set, leave blank to keep'+(e.kind==='gotify' ? '' : ' (Auth none removes it)') : '')+'" autocomplete="new-password"></label>' +
     '<div class="acts"><button class="ghost ep-test" '+(e.id ? '' : 'disabled title="Save first"')+'>Test</button>' +
-    '<button class="ghost ep-remove">Remove</button><input type="hidden" class="ep-id" value="'+esc(e.id||'')+'"></div>' +
+    '<button class="ghost ep-remove">Remove</button>' +
+    (e.has_token ? '<label><input type="checkbox" class="ep-clear"> Clear the token</label>' : '') +
+    '<input type="hidden" class="ep-id" value="'+esc(e.id||'')+'"></div>' +
     '<label class="f ep-tpl"' + ((e.kind||'ntfy') === 'custom' ? '' : ' hidden') + '>Body template, JSON. Placeholders: ' +
       '{title} {message} {event} {container} {build} {state} {time} {priority}' +
       '<textarea class="ep-template" rows="3" spellcheck="false">' + esc(e.template || '{"title": "{title}", "text": "{message}"}') + '</textarea></label>' +
@@ -1367,15 +1653,20 @@ function renderNotify(d){
     '<p class="dim">No endpoints yet.</p>';
   [].slice.call(document.querySelectorAll('#endpoints .ep')).forEach(applyKind);
   document.getElementById('skipped-threshold').value = d.skipped_threshold || 1;
-  renderKinds();
+  renderKinds('.show-key');
 }
 // One list for what is shown and what is sent. A warning kind gets a Show
 // box, and a Notify box when a notification event exists for the same
 // condition. An event with no warning behind it (a milestone, an update) gets
 // Notify alone. Drawn once both readings are in, whichever arrives second.
+// The two columns are two stores. `keep` names the boxes of the one that was
+// not read, which stay as they are on the page, because they may be unsaved.
 var NOTICES = null;
-function renderKinds(){
+function renderKinds(keep){
   if(!NOTICES || !NOTIFY) return;
+  var boxes = function(){ return keep ? [].slice.call(document.querySelectorAll(keep)) : []; };
+  var stood = {};
+  boxes().forEach(function(c){ stood[c.value] = c.checked; });
   var hidden = NOTICES.hidden || [], events = NOTIFY.events || {};
   var dismissed = {};
   (NOTICES.dismissed || []).forEach(function(n){ var k = (n.key || '').split(':')[0]; dismissed[k] = (dismissed[k] || 0) + 1; });
@@ -1401,6 +1692,7 @@ function renderKinds(){
   document.getElementById('kinds').innerHTML =
     '<table><thead><tr><th>Warning or event</th><th>Show</th><th>Notify</th><th>Dismissed</th></tr></thead><tbody>' +
     rows.join('') + '</tbody></table>';
+  boxes().forEach(function(c){ if(c.value in stood) c.checked = stood[c.value]; });
 }
 function collectHidden(){
   return [].slice.call(document.querySelectorAll('.show-key')).filter(function(c){ return !c.checked; }).map(function(c){ return c.value; });
@@ -1425,7 +1717,8 @@ document.getElementById('kinds-save').addEventListener('click', function(){
 function collectNotify(){
   var eps = [].slice.call(document.querySelectorAll('#endpoints .ep')).map(function(r){
     var g = function(c){ var el = r.querySelector(c); return el ? el.value : ''; };
-    return {id: g('.ep-id'), label: g('.ep-label'), kind: g('.ep-kind'), url: g('.ep-url'),
+    var clear = r.querySelector('.ep-clear');
+    return {id: g('.ep-id'), clear_token: !!(clear && clear.checked), label: g('.ep-label'), kind: g('.ep-kind'), url: g('.ep-url'),
             auth: g('.ep-auth'), user: g('.ep-user'), token: g('.ep-token'), template: g('.ep-template')};
   });
   var events = {};
@@ -1456,7 +1749,12 @@ document.getElementById('endpoints').addEventListener('click', function(e){
       // for a failure is in the container log.
       msg.textContent = res.ok ? 'Test delivered.'
         : 'Test not delivered. The container log says what the endpoint answered.';
-    });
+      // Only this endpoint's last delivery is drawn again, so unsaved edits stay.
+      return fetch('manage/notify', {cache:'no-store'}).then(function(r){ return r.json(); }).then(function(d){
+        var ep = (d.endpoints || []).filter(function(x){ return x.id === id; })[0];
+        if(ep) row.querySelector('.ep-last').outerHTML = lastDelivery(ep);
+      });
+    }, function(){ msg.textContent = 'The test could not be run, because the container did not answer.'; });
   }
 });
 document.getElementById('notify-save').addEventListener('click', function(){
@@ -1469,7 +1767,7 @@ document.getElementById('notify-save').addEventListener('click', function(){
 });
 
 // ---- quiet hours ----
-var DAYS = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
+""" + QUIET_CLOCK_JS + QUIET_ONCE_JS + """var DAYS = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
 function winRow(w){
   var days = DAYS.map(function(d, i){ return '<label><input type="checkbox" class="win-day" value="'+i+'"'+((w.days||[]).indexOf(i) >= 0 ? ' checked' : '')+'> '+d+'</label>'; }).join('');
   return '<div class="win"><div class="days">'+days+'</div>' +
@@ -1479,18 +1777,35 @@ function winRow(w){
 }
 function quietStateText(st){
   if(!st) return '';
+  // The windows are kept while the switch is off, and none of them does anything.
+  if(!st.enabled) return 'Off.';
   if(st.in_window){
-    var until = st.window_end ? new Date(st.window_end*1000).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}) : '';
+    var until = st.window_end_str || '';
     if(st.override_until) return 'In a window until ' + until + '. Started by hand, so left running until then.';
-    return 'In a window until ' + until + (st.active ? '. Paused by quiet hours.' : '.');
+    // After a one-off pause, only if the window is what holds the backup then.
+    return 'In a window until ' + until + (st.active && (!st.pause_until || st.pause_into_window) ? '. Paused by quiet hours.' : '.');
   }
-  if(st.next_start) return 'Next window: ' + new Date(st.next_start*1000).toLocaleString([], {weekday:'short', hour:'2-digit', minute:'2-digit'}) + '.';
-  return st.enabled ? 'No windows yet.' : '';
+  if(st.next_start) return 'Next window: ' + (st.next_start_str || '') + '.';
+  return 'No windows yet.';
 }
+// The lines above the windows. They hold nothing anyone types, so every answer
+// may redraw them.
+function renderQuietState(d){
+  renderOnce(d.state, d.clock);
+  document.getElementById('quiet-state').textContent = quietStateText(d.state);
+}
+// Not renderQuiet(), which would put the stored windows back over an unsaved edit.
+function quietChanged(d){ renderQuietState(d); }
+// Both this card and the recovery switch are read again every 30 seconds. The
+// flag is set by the first unsaved edit, and while it is set the poll updates
+// the state line only, or it would put the stored values back over the edit.
+var QUIET_DIRTY = false, QUIET_JSON = '';
+function quietEdited(){ QUIET_DIRTY = true; }
 function renderQuiet(d){
+  QUIET_DIRTY = false; QUIET_JSON = JSON.stringify(d.config);
   document.getElementById('quiet-enabled').checked = !!d.config.enabled;
   document.getElementById('windows').innerHTML = (d.config.windows||[]).map(winRow).join('') || '<p class="dim">No windows yet.</p>';
-  document.getElementById('quiet-state').textContent = quietStateText(d.state);
+  renderQuietState(d);
 }
 function collectQuiet(){
   return {enabled: document.getElementById('quiet-enabled').checked,
@@ -1502,14 +1817,27 @@ function collectQuiet(){
 function loadQuiet(){
   return fetch('manage/quiet', {cache:'no-store'}).then(function(r){ return r.json(); }).then(renderQuiet);
 }
+function pollQuiet(){
+  return fetch('manage/quiet', {cache:'no-store'}).then(function(r){ return r.json(); }).then(function(d){
+    // Unchanged is left alone too: a redraw would close a time box in use.
+    if(QUIET_DIRTY || JSON.stringify(d.config) === QUIET_JSON) renderQuietState(d);
+    else renderQuiet(d);
+  });
+}
+['input', 'change'].forEach(function(ev){
+  document.getElementById('windows').addEventListener(ev, quietEdited);
+  document.getElementById('quiet-enabled').addEventListener(ev, quietEdited);
+});
 document.getElementById('win-add').addEventListener('click', function(){
   var box = document.getElementById('windows');
   if(box.querySelector('p')) box.innerHTML = '';
   box.insertAdjacentHTML('beforeend', winRow({days:[0,1,2,3,4]}));
+  quietEdited();
 });
 document.getElementById('windows').addEventListener('click', function(e){
   if(e.target.classList && e.target.classList.contains('win-remove')){
     e.target.closest('.win').remove();
+    quietEdited();
     if(!document.querySelector('#windows .win')) document.getElementById('windows').innerHTML = '<p class="dim">No windows yet.</p>';
   }
 });
@@ -1546,7 +1874,7 @@ function loadNotices(){
     .then(function(text){
       if(text === NOTICES_JSON) return;
       NOTICES_JSON = text; var d = JSON.parse(text);
-      NOTICES = d; renderNotices(d); renderKinds();
+      NOTICES = d; renderNotices(d); renderKinds('.ev-key');
     });
 }
 document.getElementById('notices-reset').addEventListener('click', function(){
@@ -1673,14 +2001,21 @@ function wdStateText(d){
   var run = d.running ? 'watchdog running' : (d.enabled ? 'starting within a minute' : 'watchdog parked');
   return (d.enabled ? 'On' : 'Off') + ', ' + src + ', ' + run + '.';
 }
+var WD_DIRTY = false;    // an unsaved change of the switch, as for quiet hours
 function renderWatchdog(d){
+  WD_DIRTY = false;
   document.getElementById('wd-enabled').checked = !!d.enabled;
+  renderWatchdogState(d);
+}
+function renderWatchdogState(d){
   document.getElementById('wd-state').textContent = wdStateText(d);
   document.getElementById('wd-follow').hidden = d.source !== 'setting';
 }
 function loadWatchdog(){
-  return fetch('manage/watchdog', {cache:'no-store'}).then(function(r){ return r.json(); }).then(renderWatchdog);
+  return fetch('manage/watchdog', {cache:'no-store'}).then(function(r){ return r.json(); })
+    .then(function(d){ (WD_DIRTY ? renderWatchdogState : renderWatchdog)(d); });
 }
+document.getElementById('wd-enabled').addEventListener('change', function(){ WD_DIRTY = true; });
 function postWatchdog(body){
   var err = document.getElementById('wd-err'), msg = document.getElementById('wd-msg');
   err.hidden = true; msg.textContent = '';
@@ -1832,38 +2167,136 @@ document.getElementById('xfer-export').addEventListener('click', function(){
     msg.textContent = (res.body.omitted ? 'Exported without the secrets (no passphrase).' : 'Exported with the secrets encrypted.');
   });
 });
-document.getElementById('xfer-import').addEventListener('click', function(){
-  var err = document.getElementById('xfer-err'), msg = document.getElementById('xfer-imsg'), rep = document.getElementById('xfer-report');
+// The file that was checked, with the passphrase it was checked with. Import
+// sends this and does not read the file again, so what goes in is what was
+// shown. A new file or passphrase clears it, and moves the number on so that an
+// answer still on its way for the old one is dropped.
+// XFER_BUSY is set while an import runs, because a check made then would
+// describe a container that is halfway through changing.
+var XFER = null, XFER_SEQ = 0, XFER_BUSY = false;
+function xferClear(){
+  XFER = null; XFER_SEQ++;
+  document.getElementById('xfer-preview').innerHTML = '';
+  document.getElementById('xfer-preview').hidden = true;
+  document.getElementById('xfer-cmsg').textContent = '';
+  document.getElementById('xfer-err').hidden = true;
+  document.getElementById('xfer-check').disabled = XFER_BUSY || !document.getElementById('xfer-file').files.length;
+  xferButton();
+}
+function xferTicked(){
+  return [].slice.call(document.querySelectorAll('#xfer-preview .xf-on')).filter(function(c){ return c.checked; })
+    .map(function(c){ return c.value; });
+}
+function xferButton(){ document.getElementById('xfer-import').disabled = !XFER || !xferTicked().length; }
+var XF_STATE = {changes: 'would change', same: 'already the same here', skipped: 'cannot be applied here', absent: 'not in the file'};
+function xferRow(x){
+  var lines = x.changes.map(esc)
+    .concat(x.kept.map(function(s){ return '<span class="dim">Kept: ' + esc(s) + '</span>'; }))
+    .concat(x.skipped.map(function(s){ return '<span class="dim">Skipped: ' + esc(s) + '</span>'; }))
+    .concat(x.notes.map(function(s){ return '<span class="dim">Note: ' + esc(s) + '</span>'; }));
+  return '<div class="xf"><label><input type="checkbox" class="xf-on" value="' + esc(x.section) + '"' +
+    (x.can_apply && x.state === 'changes' ? ' checked' : '') + (x.can_apply ? '' : ' disabled') + '> <span><strong>' +
+    esc(x.label) + '</strong> <span class="dim">' + esc(XF_STATE[x.state] || x.state) + '</span></span></label>' +
+    (lines.length ? '<ul>' + lines.map(function(l){ return '<li>' + l + '</li>'; }).join('') + '</ul>' : '') + '</div>';
+}
+function xferCheck(){
   var f = document.getElementById('xfer-file').files[0];
-  err.hidden = true; msg.textContent = ''; rep.hidden = true;
-  if(!f){ err.textContent = 'Choose a settings file first.'; err.hidden = false; return; }
+  if(XFER_BUSY) return;
+  xferClear();
+  if(!f) return;
+  document.getElementById('xfer-report').hidden = true;
+  document.getElementById('xfer-imsg').textContent = '';
+  var seq = XFER_SEQ, pass = document.getElementById('xfer-pass').value;
+  var msg = document.getElementById('xfer-cmsg');
+  var fail = function(text){
+    if(seq !== XFER_SEQ) return;
+    var err = document.getElementById('xfer-err');
+    msg.textContent = ''; err.textContent = text; err.hidden = false;
+    document.getElementById('xfer-check').disabled = false;
+  };
+  document.getElementById('xfer-check').disabled = true;
+  msg.textContent = 'Checking.';
   var reader = new FileReader();
+  reader.onerror = function(){ fail('That file could not be read. Choose it again.'); };
   reader.onload = function(){
+    if(seq !== XFER_SEQ) return;
     var doc;
-    try { doc = JSON.parse(reader.result); } catch(e){ err.textContent = 'That file is not JSON.'; err.hidden = false; return; }
-    // One box for every outcome, with the edge saying which: green when all
-    // of the file went in, yellow when part of it was skipped or a client
-    // setting was not written, red when nothing was applied. A line of dim
-    // text under the button was read past by the first person to try this.
-    var show = function(cls, head, lines){
-      rep.className = 'notice ' + cls;
-      rep.innerHTML = '<strong>' + esc(head) + '</strong>' + (lines.length ? '<br>' + lines.map(esc).join('<br>') : '');
-      rep.hidden = false; rep.scrollIntoView({block: 'nearest'});
-    };
-    post('manage/settings/import', {doc: doc, passphrase: document.getElementById('xfer-pass').value}).then(function(res){
-      if(!res.ok){ show('n-bad', 'Import failed. Nothing was changed.', [res.body.error || 'Could not import.']); return; }
-      var lines = [], partial = false;
-      (res.body.applied || []).forEach(function(s){ lines.push('Applied: ' + s); if(s.indexOf('not written') >= 0) partial = true; });
-      (res.body.skipped || []).forEach(function(s){ lines.push('Skipped: ' + s); partial = true; });
-      (res.body.notes || []).forEach(function(s){ lines.push('Note: ' + s); partial = true; });
-      if(!(res.body.applied || []).length){ show('n-bad', 'Nothing in the file could be applied.', lines); return; }
-      show(partial ? 'n-warn' : 'n-good', partial ? 'Imported, with parts left out.' : 'Imported.', lines);
-      msg.textContent = 'Imported.';
-      loadNotify(); loadQuiet(); loadNotices(); loadClient();
-    }).catch(function(){ show('n-bad', 'Import failed.', ['The container did not answer, or answered with something other than a result.']); });
+    try { doc = JSON.parse(reader.result); } catch(e){ fail('That file is not JSON.'); return; }
+    post('manage/settings/preview', {doc: doc, passphrase: pass}).then(function(res){
+      if(seq !== XFER_SEQ) return;
+      if(!res.ok){ fail(res.body.error || 'The file could not be checked.'); return; }
+      var box = document.getElementById('xfer-preview');
+      box.innerHTML = res.body.sections.map(xferRow).join('');
+      box.hidden = false;
+      XFER = {doc: doc, passphrase: pass};
+      document.getElementById('xfer-check').disabled = false;
+      msg.textContent = xferTicked().length ? 'Nothing has been written. Clear a box to leave that section as it is.'
+                                            : 'Nothing has been written, and there is nothing in the file to change here.';
+      xferButton();
+    }).catch(function(){ fail('The container did not answer, or answered with something other than a result.'); });
   };
   reader.readAsText(f);
-});
+}
+// Only the cards that were written are read again. The others may hold edits
+// that are not saved yet.
+function xferReload(applied){
+  var cards = {notifications: loadNotify, quiet_hours: loadQuiet, doctor: loadDoctor,
+               // Forgotten first, so that an answer like the last one is still drawn.
+               warnings: function(){ NOTICES_JSON = ''; return loadNotices(); },
+               recovery: function(){ WD_DIRTY = false; return loadWatchdog(); }, mountpoints: loadMounts,
+               wine: loadWine, client: loadClient,
+               // A rule being edited is known by its place in the list, and
+               // that place can now hold another rule.
+               exclusions: function(){ if(EXC_EDIT !== null){ excFill(null); excMode(null); } return loadExclusions(); }};
+  applied.forEach(function(s){ var f = cards[s.split(':')[0]]; if(f) f(); });
+}
+function xferImport(){
+  var msg = document.getElementById('xfer-imsg'), rep = document.getElementById('xfer-report');
+  var sections = xferTicked();
+  if(!XFER || !sections.length) return;
+  var body = {doc: XFER.doc, passphrase: XFER.passphrase, sections: sections};
+  // The preview goes once it is used. After an import it would describe a
+  // container that is no longer like that.
+  XFER_BUSY = true;
+  xferClear();
+  rep.hidden = true; msg.textContent = 'Importing.';
+  // One box for every outcome, with the edge saying which: green when all
+  // that was ticked went in, yellow when part of it was skipped or a client
+  // setting was not written, red when nothing was applied. A line of dim
+  // text under the button was read past by the first person to try this.
+  var show = function(cls, head, lines){
+    XFER_BUSY = false; msg.textContent = '';
+    document.getElementById('xfer-check').disabled = !document.getElementById('xfer-file').files.length;
+    rep.className = 'notice ' + cls;
+    rep.innerHTML = '<strong>' + esc(head) + '</strong>' + (lines.length ? '<br>' + lines.map(esc).join('<br>') : '');
+    rep.hidden = false; rep.scrollIntoView({block: 'nearest'});
+  };
+  post('manage/settings/import', body).then(function(res){
+    // Only a write that failed answers with `applied`. Every other refusal
+    // comes from the checks, before anything is written.
+    if(!res.ok){
+      var why = [res.body.error || 'Could not import.'];
+      if(!res.body.applied){ show('n-bad', 'Import failed. Nothing was changed.', why); return; }
+      res.body.applied.forEach(function(s){ why.push('Applied before that: ' + s); });
+      show('n-bad', 'Import stopped partway.', why);
+      xferReload(res.body.applied);
+      return;
+    }
+    var lines = [], partial = false;
+    (res.body.applied || []).forEach(function(s){ lines.push('Applied: ' + s); if(s.indexOf('not written') >= 0) partial = true; });
+    (res.body.skipped || []).forEach(function(s){ lines.push('Skipped: ' + s); partial = true; });
+    (res.body.notes || []).forEach(function(s){ lines.push('Note: ' + s); partial = true; });
+    if(!(res.body.applied || []).length){ show('n-bad', 'Nothing in the file could be applied.', lines); return; }
+    show(partial ? 'n-warn' : 'n-good', partial ? 'Imported, with parts left out.' : 'Imported.', lines);
+    xferReload(res.body.applied);
+  }).catch(function(){ show('n-bad', 'Import failed.', ['The container did not answer, or answered with something other than a result.']); });
+}
+document.getElementById('xfer-file').addEventListener('change', xferClear);
+document.getElementById('xfer-pass').addEventListener('input', xferClear);
+document.getElementById('xfer-preview').addEventListener('change', xferButton);
+document.getElementById('xfer-check').addEventListener('click', xferCheck);
+document.getElementById('xfer-import').addEventListener('click', xferImport);
+xferClear();     // a browser can put the chosen file back after a reload
 loadClient();
 loadNotify();
 loadQuiet();
@@ -1873,11 +2306,75 @@ loadWine();
 loadMounts();
 loadDoctor();
 loadExclusions();
-setInterval(loadQuiet, 30000);
+setInterval(pollQuiet, 30000);
 setInterval(loadWatchdog, 30000);
 setInterval(loadNotices, 30000);
 </script>
 </body></html>
+"""
+
+
+# post() as the Tools tab has it, for the pages that had no use for one before.
+POST_JS = """function post(url, body){
+  return fetch(url, {method:'POST', cache:'no-store',
+    headers:{'Content-Type':'application/json','X-Requested-With':'bb64'},
+    body:JSON.stringify(body || {})}).then(function(r){ return r.json().then(function(j){
+      if(!r.ok) throw new Error(j && j.error ? j.error : ('HTTP ' + r.status)); return j; }); });
+}
+"""
+
+# The panel that stands in for the readings until somebody signs in, once for the
+# Monitor, Status and Tools tabs so that all say the same. It goes before each
+# page's own script and uses that page's esc() and post(). It is redrawn only when
+# the stage changes, so a poll does not take the focus from the button in it or
+# wipe what came of pressing it.
+SETUP_JS = """var SETUP_SHOWN = null;
+function setupPending(s){ return !!(s && s.signed_in === false); }
+function setupHtml(s){
+  var desk = '<a href="/?tab=desktop" target="_top" class="to-desktop">desktop tab</a>';
+  var says = {
+    installing: ['Backblaze is being installed.', 'The container downloads the client first. Its installer then ' +
+      'opens on the ' + desk + ' and asks you to sign in. If the download fails, the container log says ' +
+      'why, and you can ask for it again here.'],
+    sign_in: ['Backblaze is waiting for you to sign in.', 'Its installer is open on the ' + desk +
+      '. Nothing is backed up until you have signed in there.'],
+    closed: ['The installer was closed before anybody signed in.', 'Nothing is backed up. Run the installer ' +
+      'again, then sign in on the ' + desk +
+      '. If it does not open, the container log says why.']
+  }[s.stage] || ['Nobody has signed in to Backblaze yet.', 'Sign in on the ' + desk + '.'];
+  var ask = {installing: 'Try the download now', closed: 'Run the installer again'}[s.stage];
+  return '<strong>' + esc(says[0]) + '</strong> ' + says[1] + (ask
+    ? '<div class="setup-ask"><button type="button" id="setup-run">' + ask + '</button> ' +
+      '<span id="setup-said" role="status"></span></div>' : '');
+}
+function askInstaller(btn){
+  var said = document.getElementById('setup-said');
+  btn.disabled = true;
+  said.textContent = 'Asking';
+  // Live again after ten seconds: the request is taken within five, and a
+  // download that fails can be asked for again.
+  post('manage/installer').then(function(j){
+    said.textContent = j.detail;
+    setTimeout(function(){ btn.disabled = false; }, 10000);
+  }, function(e){ said.textContent = String(e && e.message || e); btn.disabled = false; });
+}
+function showSetup(s){
+  var el = document.getElementById('setup'), stage = setupPending(s) ? s.stage : '';
+  if(stage === SETUP_SHOWN) return;
+  SETUP_SHOWN = stage;
+  el.hidden = !stage;
+  el.innerHTML = stage ? setupHtml(s) : '';
+}
+document.addEventListener('click', function(e){
+  // The link loads the whole shell again, which reconnects the desktop. Inside
+  // the shell's frame, asking it to change tabs leaves the desktop as it is.
+  var a = e.target;
+  if(a && a.id === 'setup-run') return askInstaller(a);
+  if(!a || !a.classList || !a.classList.contains('to-desktop') || window.parent === window) return;
+  if(e.ctrlKey || e.metaKey || e.shiftKey) return;
+  e.preventDefault();
+  window.parent.postMessage({bb64: 'tab', n: 1}, location.origin);
+});
 """
 
 
@@ -1891,7 +2388,7 @@ setInterval(loadNotices, 30000);
 # finished, and then the skipped list under it. It is the page to look at when
 # the monitor shows a red band.
 STATUS_HTML = """<!doctype html>
-<html><head><meta charset="utf-8">
+<html lang="en-GB"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Backblaze 64 Status</title>
 <style>
@@ -1938,6 +2435,7 @@ STATUS_HTML = """<!doctype html>
   .notice.n-good{border-left-color:var(--good);}
   .notice.n-info{border-left-color:var(--title);}
   .notice a{color:var(--title);}
+  .setup-ask{margin-top:8px;}
   /* Dim, so turning a warning off comes after reading it and is not the first
      thing the eye lands on. */
   .notice a.dismiss{color:var(--dim);white-space:nowrap;}
@@ -1953,13 +2451,27 @@ STATUS_HTML = """<!doctype html>
   .err{color:var(--bad);margin-top:8px;}
   @media (max-width:560px){ table,thead,tbody,tr,th,td{display:block;}
     thead{display:none;} tr{border-bottom:1px solid var(--border);padding:6px 0;}
-    th,td{border:none;padding:2px 0;white-space:normal;} }
+    th,td{border:none;padding:2px 0;white-space:normal;}
+    /* Two short cells a row, which a phone has room for side by side. */
+    #uploaded tr{display:flex;justify-content:space-between;} }
+""" + QUIET_ONCE_CSS + """  input[type=time]{padding:6px 8px;border-radius:4px;border:1px solid var(--border);
+    background:var(--bg);color:var(--text);font:inherit;color-scheme:dark;}
 """ + LOOK_CSS + """</style></head><body>
 
 <h1>Status</h1>
 <p class="dim">What needs your attention, from the client's records.</p>
 
+<div id="setup" class="notice n-warn" aria-live="polite" hidden></div>
 <div id="notices" aria-live="polite"></div>
+
+<!-- Hidden until somebody signs in: with no backup there is nothing to report,
+     and "nothing skipped" would read as though everything were safe. -->
+<div id="signed-in">
+<h2>Pause</h2>
+<div class="panel" id="once-panel">
+  <p class="dim" style="margin:0">Pause the backup until a chosen time, or skip one window of the quiet hours
+  set on the <a href="/?tab=settings" target="_top">Settings tab</a>. Starting the backup yourself ends the pause.</p>
+""" + QUIET_ONCE_HTML + """</div>
 
 <h2>The backup client</h2>
 <div class="panel" id="client">
@@ -1969,9 +2481,14 @@ STATUS_HTML = """<!doctype html>
   <div id="client-body" hidden></div>
 </div>
 
+<h2>Uploaded per day</h2>
+<div class="panel" id="uploaded">
+  <p class="dim" style="margin:0">No reading yet. The figures come from the client's transmit logs.</p>
+</div>
+
 <h2>Last 24 hours</h2>
 <p class="dim" id="tl-none">Nothing recorded yet.</p>
-<ul id="timeline" class="tl" hidden></ul>
+<ul id="timeline" class="tl" tabindex="0" aria-label="Last 24 hours" hidden></ul>
 
 <h2>Skipped files</h2>
 <p class="dim">Files Backblaze has given up on. They are not queued and they are not
@@ -1992,7 +2509,7 @@ them.</p>
 
 <div id="some" hidden>
   <div class="panel">
-    <div id="summary"></div>
+    <div id="skipcount"></div>
     <div class="chips" id="chips"></div>
     <p id="trunc" class="dim" style="margin:10px 0 0" hidden></p>
   </div>
@@ -2014,11 +2531,12 @@ them.</p>
     <p id="empty" class="dim" hidden>Nothing matches that filter.</p>
   </div>
 </div>
+</div>
 
 <div class="err" id="err" hidden></div>
 
 <script>
-function esc(s){ return String(s==null?'':s).replace(/[&<>\"']/g, function(c){
+""" + POST_JS + SETUP_JS + """function esc(s){ return String(s==null?'':s).replace(/[&<>\"']/g, function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c]; }); }
 // The client reports constants such as BZ_FILE_PERMANENT_BAD_PERMISSIONS.
 // Shouting an identifier at someone is not an explanation, so the prefix goes
@@ -2028,6 +2546,7 @@ function pretty(r){
   var s = String(r==null?'':r).replace(/^BZ_/, '').replace(/^FILE_/, '');
   return s ? s.toLowerCase().replace(/_/g, ' ') : String(r==null?'':r);
 }
+""" + QUIET_CLOCK_JS + QUIET_ONCE_JS + """function quietChanged(d){ renderOnce(d.state, d.clock); load(); }
 var PERM = 'BZ_FILE_PERMANENT_BAD_PERMISSIONS';
 var DATA = null;   // the last answer from /manage/status
 var REASON = '';   // the reason chip in force, empty meaning all of them
@@ -2053,7 +2572,7 @@ function render(){
   if (list && list.reasons) { reasons = list.reasons; }
   else { files.forEach(function(f){ reasons[f.reason] = (reasons[f.reason] || 0) + 1; }); }
   var total = list.total;
-  document.getElementById('summary').innerHTML =
+  document.getElementById('skipcount').innerHTML =
     '<strong>' + total + (total === 1 ? ' file' : ' files') + ' skipped.</strong>';
 
   var names = Object.keys(reasons).sort(function(a, b){ return reasons[b] - reasons[a]; });
@@ -2134,6 +2653,9 @@ function renderNotices(j){
       'update the payment details on the account. The client picks it up on its own afterwards.';
     else if(h.kind === 'filecheck') extra = ' Run bb-doctor from the ' + tools + '.';
     else if(h.kind === 'stale') extra = ' The client has not finished a pass within the limit set in its settings.';
+    else if(h.kind === 'noupload') extra = ' The backup is not paused, scanning or in quiet hours.' +
+      ' Open the desktop to see what the client says, and run bb-doctor from the ' + tools +
+      '. This clears at the next upload.';
     else if(h.kind === 'lostlock') extra = ' Every pass aborts at the transmit step once its file list is built, ' +
       'and the next one a few minutes later does the same, while large files keep uploading through the other ' +
       'path so the rest of the page looks normal. Seen with Backblaze client 10.0.3.1075 under an unpatched Wine, ' +
@@ -2159,10 +2681,21 @@ function renderNotices(j){
   }
   if(j.paused){
     var pausing = j.state === 'Pausing', pl = j.pause_label || {}, q = j.quiet || {};
-    var title = pausing ? 'Backup pausing.' : (q.active ? 'Paused for quiet hours.' : (pl.title || 'Backup paused') + '.');
+    var due = q.pause_until || (q.enabled && q.in_window);
+    var zone = clockDiffers(q.clock) ? ' container time' : '';
+    var title = pausing ? 'Backup pausing.'
+              : q.active && !due ? 'Backup resuming.'
+              : (q.active ? (q.pause_until ? 'Paused until ' + q.pause_until_str + zone : 'Paused for quiet hours') + '.'
+                          : (pl.title || 'Backup paused') + '.');
     var detail = pausing ? 'The client is finishing the transfers already in flight.'
+               : q.active && !due
+               ? 'The pause is over, and the backup is being started again.'
+               : q.active && q.pause_until
+               ? (q.pause_into_window ? 'Quiet hours cover that time, so the backup stays paused' +
+                                        (q.resumes_str ? ' until ' + esc(q.resumes_str) + zone : '') + '.'
+                                      : 'The backup starts again then.')
                : q.active ? 'The backup starts again when the window ends' +
-                            (q.window_end ? ', at ' + esc(fmtTime(q.window_end)) : '') + '.'
+                            (q.window_end_str ? ', at ' + esc(q.window_end_str) + zone : '') + '.'
                // Escaped like everything else here. For a code the monitor
                // knows, this is one of the monitor's constants. For one it
                // does not, it is the reason string from the client's
@@ -2190,7 +2723,8 @@ function renderNotices(j){
              esc(j.first_backup.pct) + '% sent after ' + esc(fd) + ' day' + (fd === 1 ? '' : 's') +
              '. A first upload of a large set takes as long as it takes. This is not a fault.</div>');
   }
-  if(!out.length){
+  // Before the sign-in the panel above says what is needed.
+  if(!out.length && !setupPending(j.setup)){
     out.push('<div class="notice n-good"><strong class="good">Nothing needs your attention.</strong> ' +
              '<span class="dim">State: ' + esc(j.state || 'unknown') + '.</span></div>');
   }
@@ -2270,6 +2804,26 @@ function renderClient(c){
   body.innerHTML = out.join('');
 }
 
+// Data sent on each of the last seven days. A day the logs have no line for is
+// not a day with nothing sent, so the two read differently.
+function renderUploaded(u){
+  if(!u) return;
+  var many = u.average_days !== 1;
+  document.getElementById('uploaded').innerHTML = '<table><thead><tr><th>Day</th><th>Uploaded</th></tr></thead><tbody>' +
+    u.days.map(function(r){
+      return '<tr><td>' + esc(r.label) + '</td><td>' +
+        (r.size_str == null ? '<span class="dim">no reading</span>' : esc(r.size_str)) +
+        (r.partial ? ' <span class="dim">(partly seen)</span>' : '') + '</td></tr>';
+    }).join('') + '</tbody></table>' +
+    '<p style="margin:8px 0 0">' + (u.last_str == null ? '' : '<strong>Last upload:</strong> ' + esc(u.last_str) + ' ago. ') +
+    (u.total_str == null ? '' : '<strong>Last 7 days:</strong> ' + esc(u.total_str) + '. ') +
+    (u.average_str == null ? '' : '<strong>Daily average:</strong> ' + esc(u.average_str) + ', over ' +
+      (many ? 'the ' + esc(u.average_days) + ' whole days' : 'the one whole day') + ' before today.') + '</p>' +
+    '<p class="dim" style="margin:8px 0 0">' +
+    (u.catching_up ? 'Still reading the logs, so these figures will rise. ' : '') +
+    'Data sent to Backblaze, counted from the transmit logs. Files it already held are not in it.</p>';
+}
+
 function fmtTime(epoch){ try { var d = new Date(epoch*1000); return (d.getHours()<10?'0':'')+d.getHours()+':'+(d.getMinutes()<10?'0':'')+d.getMinutes(); } catch(e){ return ''; } }
 function fmtDate(epoch){ try { return new Date(epoch*1000).toLocaleDateString(undefined, {day:'numeric', month:'long'}); } catch(e){ return ''; } }
 function renderTimeline(list){
@@ -2301,7 +2855,11 @@ function load(){
   // a freeze should not wait for a page reload to appear.
   return fetch('manage/status', {cache:'no-store'})
     .then(function(r){ return r.json(); })
-    .then(function(j){ DATA = j; err.hidden = true; renderNotices(j); renderClient(j.client);
+    .then(function(j){ DATA = j; err.hidden = true; showSetup(j.setup);
+                       document.getElementById('signed-in').hidden = setupPending(j.setup);
+                       renderNotices(j);
+                       if(j.quiet) renderOnce(j.quiet, j.quiet.clock); renderClient(j.client);
+                       renderUploaded(j.uploaded);
                        renderTimeline(j.timeline); render(); })
     .catch(function(){ err.textContent = 'Could not read the status.';
                        err.hidden = false; });
@@ -2367,7 +2925,7 @@ setInterval(load, 15000);
 # prints. A line it does not recognise is shown plain, so a change of wording in
 # a tool never hides anything.
 TOOLS_HTML = """<!doctype html>
-<html><head><meta charset="utf-8">
+<html lang="en-GB"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Backblaze 64 Tools</title>
 <style>
@@ -2387,6 +2945,7 @@ TOOLS_HTML = """<!doctype html>
   button.ghost{background:transparent;color:var(--text);font-weight:400;}
   button[disabled]{opacity:.5;cursor:default;}
   a{color:var(--title);}
+  .setup-ask{margin-top:10px;}
   .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0 0;}
   .status{font-size:13px;color:var(--dim);margin-left:auto;}
   /* An option is a checkbox with the flag it stands for and what it does, so
@@ -2433,6 +2992,11 @@ TOOLS_HTML = """<!doctype html>
 the program prints it, ready to copy into a forum post or an issue.</p>
 <p class="dim" id="build"></p>
 
+<div class="panel" id="setup-card" hidden>
+  <h2>Backblaze's installer</h2>
+  <div id="setup" aria-live="polite" hidden></div>
+</div>
+
 <div id="tools"></div>
 
 <div class="panel" id="report">
@@ -2454,7 +3018,7 @@ the program prints it, ready to copy into a forum post or an issue.</p>
 <div class="err" id="err" hidden></div>
 
 <script>
-function esc(s){ return String(s==null?'':s).replace(/[&<>\"']/g, function(c){
+""" + SETUP_JS + """function esc(s){ return String(s==null?'':s).replace(/[&<>\"']/g, function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c]; }); }
 var HDR = {'X-Requested-With':'bb64', 'Content-Type':'application/json'};
 function asJson(r){ return r.json().then(function(j){
@@ -2466,7 +3030,7 @@ function showErr(e){ var el = document.getElementById('err');
   el.textContent = String(e && e.message || e); el.hidden = false; }
 function clearErr(){ document.getElementById('err').hidden = true; }
 
-// The prefixes bb-doctor prints, and bb-health's three words. A line that
+// The prefixes bb-doctor prints, and bb-health's first word. A line that
 // matches none of them is shown plain, so a change of wording in a tool only
 // loses the colour.
 function cls(line){
@@ -2477,7 +3041,7 @@ function cls(line){
   if(line.indexOf('         -> fixed: ') === 0) return 'fixed';
   if(line.indexOf('         ') === 0) return 'note';
   if(line.indexOf('-----') === 0) return 'rule';
-  if(line === 'OK') return 'ok';
+  if(line === 'OK' || line.indexOf('OK ') === 0) return 'ok';
   if(line.indexOf('HANG') === 0 || line.indexOf('WEDGE') === 0 || line.indexOf('DOWN') === 0 || line.indexOf('FROZEN') === 0) return 'fail';
   if(line.length && line.charAt(0) !== ' ') return 'heading';
   return '';
@@ -2716,6 +3280,15 @@ get('manage/tools').then(function(j){
   j.tools.forEach(function(t){ if(t.running || t.last_job) poll(t.name, t.running || t.last_job); });
 }).catch(showErr);
 loadReport();
+// The installer's card, for as long as nobody has signed in.
+function loadSetup(){
+  get('manage/installer').then(function(j){
+    showSetup(j.setup);
+    document.getElementById('setup-card').hidden = !setupPending(j.setup);
+    if(setupPending(j.setup)) setTimeout(loadSetup, 5000);
+  }).catch(function(){ setTimeout(loadSetup, 15000); });
+}
+loadSetup();
 // A link from the Status tab can ask for a bundle straight away.
 try { if(new URLSearchParams(location.search).get('run') === 'report') buildReport(); } catch(e){}
 </script>
@@ -2759,7 +3332,7 @@ def api_v1_payload(d):
 
     recent = []
     for r in (d.get("recent") or []):
-        row = {"name": r["name"], "time": r["t"], "chunked": bool(r["chunked"])}
+        row = {"id": r["id"], "name": r["name"], "time": r["t"], "chunked": bool(r["chunked"])}
         if r["chunked"]:
             row.update(parts={"done": min(r["done"], r["total"]), "total": r["total"]},
                        bytes=r["bytes"], seconds=max(0, r["last"] - r["first"]))
@@ -2782,6 +3355,9 @@ def api_v1_payload(d):
         "time": int(time.time()),
         "poll_interval_seconds": INT,
         "state": d.get("state"),
+        # How far the first sign-in has got. "state" reads Idle before it, as it
+        # did before this field came, so that a consumer's table of states holds.
+        "setup": d.get("setup"),
         "paused": (d.get("pause") or {}).get("paused", False),
         "pause": d.get("pause"),
         # The same pause as words, so a consumer can show a reason without
@@ -2818,7 +3394,7 @@ def api_v1_payload(d):
         "scan": {"dirs_done": sc.get("dirs_done"), "dirs_total": sc.get("dirs_total"),
                  "pct": round(sc["pct"], 2) if sc.get("pct") is not None else None,
                  "files": sc.get("files"), "bytes": sc.get("bytes")} if sc else None,
-        "health": health_entries(d.get("health")),
+        "health": health_entries(d.get("health"), d.get("noupload_since")),
         "skipped_files": d.get("skipped"),
         # The counts above say how many were given up on, and this names them. It
         # is kept at the top level instead of under "files" because it answers a
@@ -2855,6 +3431,8 @@ def api_v1_payload(d):
         "milestones": d.get("milestones"),
         # One sample a day of percent complete, oldest first, for plotting.
         "progress_history": d.get("progress_history"),
+        # Bytes sent on each of the last seven local days, from the transmit logs.
+        "uploaded": d.get("uploaded"),
         # What the set is made of, from the client's category totals. Counts
         # only, because the client does not break its byte total down the same
         # way, so a per-category size would have to be invented.
@@ -2971,7 +3549,7 @@ _timeline = bbtimeline.Timeline()  # state changes and upload summaries, 24 hour
 _timeline_lock = threading.Lock()
 _events_cv = threading.Condition()
 _events_seq = 0
-_quiet = bbquiet.Scheduler(bbctl.run)
+_quiet = bbquiet.Scheduler(bbctl.run, store=bbquiet.STATE)
 _WATCHED = ("state", "paused")
 
 # Held while a bzcli reading is in flight. bbconfig.read() starts a Wine process
@@ -3010,6 +3588,29 @@ def _refresh_client():
         sys.stderr.write("bb-monitor-web: client configuration: %s\n" % exc)
 
 
+def _quiet_body(conf):
+    """What the quiet-hours panel is drawn from."""
+    return {"schema": bbapi.SCHEMA, "config": conf, "state": _quiet_state(conf),
+            "clock": bbquiet.clock()}
+
+
+def _quiet_state(conf=None):
+    """The scheduler's state, and whether it is still waiting for the client.
+    The client is also launched when its installer was closed before the sign-in,
+    so both are looked at."""
+    with _lock:
+        ok = _latest.get("ok", False)
+    return dict(_quiet.state(conf), waiting=not (ok and bbconfig.ready() and bbdata.signed_in()))
+
+
+def _control(name):
+    """Run one of bbctl's actions for a person. A resume goes through the
+    quiet-hours scheduler, or it would pause the backup again."""
+    if name == "backup-now":
+        return _quiet.resume(lambda: bbctl.run(name))
+    return bbctl.run(name)
+
+
 def _after_snapshot(api):
     global _events_seq
     # Ahead of the ok check. When collection from Backblaze's files is failing,
@@ -3026,7 +3627,13 @@ def _after_snapshot(api):
     except Exception as exc:                   # a notifier fault must not stop the poll
         sys.stderr.write("bb-monitor-web: notify: %s\n" % exc)
     try:
-        _quiet.observe(api)
+        # A pause sent before the client is up would boot Wine under this
+        # service's environment. The scheduler keeps what it still has to do,
+        # so a window that ends while the client is down is resumed on the
+        # first poll after it is back. With no account there is nothing to pause,
+        # and the client would be asked again every minute and a half.
+        if bbconfig.ready() and bbdata.signed_in():
+            _quiet.observe(api)
     except Exception as exc:
         sys.stderr.write("bb-monitor-web: quiet hours: %s\n" % exc)
     # The streams are woken every poll, and each one compares its signature and
@@ -3045,8 +3652,8 @@ def summary_text(api):
     """The status as five lines of plain text, for pasting into a support thread.
     Nothing in it names a file."""
     if not api or not api.get("ok"):
-        return "Backblaze 64 %s: monitor not ready (%s)\n" % (api.get("build") if api else "?",
-                                                              (api or {}).get("error"))
+        # The payload carries no build until there is a sample to go with it.
+        return "Backblaze 64 %s: monitor not ready (%s)\n" % (BUILD_LABEL, (api or {}).get("error"))
     b = api.get("backup") or {}
     lat = api.get("latency") or {}
     rate = api.get("rate_bytes_per_sec") or 0
@@ -3070,8 +3677,10 @@ def summary_text(api):
             # bbdata says "improving" or "worsening". The words the page and the
             # terminal monitor put on screen are "better" and "slower".
             if tr and tr.get("direction") in ("improving", "worsening"):
+                # Rounded to the nearest day, as the page rounds it. The trend is
+                # steady up to a day, so there is never less than one to report.
                 line += " (%dd %s than yesterday)" % (
-                    abs(tr.get("delta_seconds", 0)) // 86400,
+                    (abs(tr.get("delta_seconds", 0)) + 43200) // 86400,
                     "better" if tr["direction"] == "improving" else "slower")
         parts.append(line)
     sc = api.get("scan")
@@ -3088,11 +3697,16 @@ def summary_text(api):
 def metrics_text(api):
     """Prometheus text exposition of the numbers in the status payload."""
     out = []
+    declared = set()
     def g(name, value, help_, labels=""):
         if value is None:
             return
-        out.append("# HELP bb64_%s %s" % (name, help_))
-        out.append("# TYPE bb64_%s gauge" % name)
+        # The format allows one HELP and one TYPE per name, and a strict parser
+        # refuses the whole reply over a second one.
+        if name not in declared:
+            declared.add(name)
+            out.append("# HELP bb64_%s %s" % (name, help_))
+            out.append("# TYPE bb64_%s gauge" % name)
         out.append("bb64_%s%s %s" % (name, labels, value))
     if not api or not api.get("ok"):
         g("up", 0, "1 when the monitor has a snapshot")
@@ -3136,14 +3750,21 @@ def metrics_text(api):
     # long as that state lasts, and a pager that does that gets ignored. What
     # was dismissed is not hidden, though. health_dismissed reports it, so a
     # dashboard can still show the state and a rule can still be written on it.
-    for k in ("frozen", "filecheck", "stale", "skipped", "licence", "renewal", "lostlock"):
+    #
+    # Two loops, because the format wants every sample of one name together.
+    for k in HEALTH_KINDS:
         g("health_warning", 1 if (k in kinds and k not in gone) else 0,
           "1 while this warning is raised and has not been dismissed", '{kind="%s"}' % k)
+    for k in HEALTH_KINDS:
         g("health_dismissed", 1 if k in gone else 0,
           "1 while this warning is raised and has been dismissed", '{kind="%s"}' % k)
     up = api.get("uploads_today") or {}
     g("uploads_today", up.get("success"), "Successful uploads recorded today")
     g("upload_retries_today", up.get("retried_attempts"), "Attempts a vault turned away today")
+    g("uploaded_today_bytes", (api.get("uploaded") or {}).get("today_bytes"),
+      "Bytes uploaded since local midnight, from the transmit logs")
+    g("last_upload_timestamp_seconds", (api.get("uploaded") or {}).get("last_at"),
+      "When an upload last finished, epoch seconds")
     g("compress_saved_bytes", api.get("compress_saved_bytes"), "Bytes saved by compression")
     g("last_backup_days", api.get("last_backup_days"), "Days since a backup pass completed")
     return "\n".join(out) + "\n"
@@ -3153,7 +3774,7 @@ def metrics_text(api):
 CONTAINER_HTML = bbcontainer_page.html(THEME_CSS, PAGE_CSS, LOOK_CSS)
 
 INDEX_HTML = """<!doctype html>
-<html><head><meta charset="utf-8">
+<html lang="en-GB"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Backblaze 64 &bull; Upload Monitor</title>
 <link id="favicon" rel="icon" type="image/svg+xml" href="">
@@ -3186,7 +3807,7 @@ INDEX_HTML = """<!doctype html>
        cursor:pointer;}
   /* The panel titles sit 10px above their panel's border, so the top padding
      has to be more than that or the first title lands on the top bar. */
-  main{padding:20px 10px 10px;max-width:1100px;margin:0 auto;}
+  main{padding:20px 10px 10px;width:100%;max-width:1100px;margin:0 auto;}
   .panel{border:1px solid var(--border);border-radius:2px;margin-bottom:12px;padding:10px 14px;
        position:relative;background:var(--panel);transition:background .25s,border-color .25s;}
   .panel > .ptitle{position:absolute;top:-10px;left:14px;background:var(--bg);
@@ -3220,7 +3841,11 @@ INDEX_HTML = """<!doctype html>
     .vgrid .vp{margin-right:6px;}
     .vgrid .track{width:auto;}
   }
-  .stat{white-space:nowrap;}
+  /* No nowrap. A reading moves to a line of its own before it breaks, so it
+     only wraps when it is wider than the screen, and nowrap made the page
+     scroll sideways on a phone instead. */
+  .stat{overflow-wrap:anywhere;}
+  .stat.gauge{flex-wrap:wrap;}
   @media (max-width:560px){
     .srow{gap:2px;}
     .srow-label{flex:1 0 100%;}
@@ -3283,6 +3908,12 @@ INDEX_HTML = """<!doctype html>
   #empty{opacity:.6;}
   #err{color:var(--bad);padding:10px;}
   #health a{color:inherit;text-decoration:underline;flex:1 1 auto;min-width:0;}
+  #setup{border-color:var(--warn);line-height:1.5;}
+  #setup a{color:var(--title);}
+  .setup-ask{margin-top:8px;}
+  #setup-run{font:inherit;font-weight:bold;padding:8px 12px;border-radius:2px;cursor:pointer;
+       background:var(--hi-bg);color:var(--hi-fg);border:1px solid var(--border);}
+  #setup-run[disabled]{opacity:.5;cursor:default;}
   #health{color:var(--hi-bg);background:var(--bad);padding:4px 10px;margin-bottom:18px;
        border-radius:2px;font-weight:bold;}
   /* One row per warning, each with a dismiss control, because a person may
@@ -3389,15 +4020,6 @@ INDEX_HTML = """<!doctype html>
     .file-row{display:block;}
     .file-row .track{width:100%;flex:none;}
     .file-row .meta{margin-top:2px;gap:4px 10px;}
-    /* .stat is nowrap, which is right for the short readouts but not for the
-       composition line: five categories on one line is wider than the screen
-       and was what pushed the page sideways at 375px. It carries separators,
-       so it can break at them. */
-    .stat.wraps{white-space:normal;}
-    /* The Backup gauge carries a label, a bar, a percentage and an ETA, which
-       is more than fits on one line here. Let it wrap instead of pushing the
-       page sideways. */
-    .stat.gauge{white-space:normal;flex-wrap:wrap;}
     /* "live, refreshing every 2s" is the least useful thing in the footer */
     #footer-live{display:none;}
     #footer{grid-template-columns:1fr auto;}
@@ -3478,6 +4100,7 @@ INDEX_HTML = """<!doctype html>
 </div>
 <main>
   <div id="err" style="display:none"></div>
+  <div class="panel" id="setup" aria-live="polite" hidden></div>
   <div id="health" style="display:none" aria-live="polite"></div>
   <div class="panel" id="completion" style="display:none" aria-live="polite"></div>
   <div class="panel" id="panel-status">
@@ -3498,7 +4121,7 @@ INDEX_HTML = """<!doctype html>
 </main>
 <div id="footer"><span id="footer-live">live, refreshing every 2s</span><span id="footer-server"></span><span id="build"></span></div>
 <script>
-// What bounds the rate. Wine answers the ideal-send-backlog query with a fixed
+""" + POST_JS + SETUP_JS + """// What bounds the rate. Wine answers the ideal-send-backlog query with a fixed
 // 64 KB, so a connection carries at most that in flight and is limited by it
 // divided by the round trip. Stated as a measurement without advice, because on
 // a live container the observed rate has been seen above what this predicts. It
@@ -3576,13 +4199,13 @@ var STAT_ITEMS = [
   ['Progress', [['backup','Backup total'],['drives','Per drive'],['remaining','Files remaining'],
                 ['first','First backup'],['since','Backing up since'],['composition','What it is made of'],
                 ['encrypted','Encryption']]],
-  ['Today', [['uploads','Uploads today'],['week','Last seven days'],['today','Today in one line'],
+  ['Today', [['uploads','Uploads today'],['week','Last seven days'],['sent','Uploaded per day'],['lastup','Last upload'],['today','Today in one line'],
              ['compression','Compression saved'],['clientest','Client estimate']]],
   ['System', [['mem','Memory'],['swap','Swap']]]
 ];
 var STAT_PRESETS = {
   minimal: ['state','rate','inherit','backup'],
-  normal: ['state','rate','threads','rtt','session','scan','inherit','backup','remaining','first','uploads','today','mem','swap'],
+  normal: ['state','rate','threads','rtt','session','scan','inherit','backup','remaining','first','uploads','sent','lastup','today','mem','swap'],
   everything: null      // null means every item there is
 };
 var STAT_ALL = STAT_ITEMS.reduce(function(a, g){ return a.concat(g[1].map(function(i){ return i[0]; })); }, []);
@@ -3736,10 +4359,11 @@ function uploadStripHtml(hist){
 // A count in the hundreds of thousands cannot be read at a glance in full, and
 // the status row is meant to be glanced at. One decimal from a million up,
 // because 1.0M and 1.9M are a real difference. None at the thousand mark,
-// because 75k and 75.3k are not. The exact figure lives in the tooltip.
+// because 75k and 75.3k are not. From 999,500, which would round to 1000k, it is
+// 1.0M. The exact figure lives in the tooltip.
 function fmtCount(n){
   if(n == null) return '';
-  if(n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
+  if(n >= 999500) return (n / 1000000).toFixed(1) + 'M';
   if(n >= 1000) return Math.round(n / 1000) + 'k';
   return String(n);
 }
@@ -3765,7 +4389,7 @@ function compositionHtml(c){
   // the browser ever saw it, which would end the JavaScript string in mid-air.
   var tip = esc(c.files.toLocaleString() + ' files in total') + '&#10;' +
             tips.join('&#10;');
-  return '<span class="stat dim wraps" title="' + tip + '">' +
+  return '<span class="stat dim" title="' + tip + '">' +
          esc(fmtCount(c.files)) + ' files: ' + esc(parts.join(' • ')) + '</span>';
 }
 // An estimate says more against yesterday's than on its own, so the gauge
@@ -3836,7 +4460,7 @@ var aboutDone = false, aboutSince = null;
 // The state, and when paused, who paused it and until when. The client's
 // reason code sits in the tooltip for anyone searching Backblaze's help for it.
 function stateHtml(d){
-  var stateCls = d.state==='Transmitting' ? 'good' : (['Scanning','Preparing'].includes(d.state) ? 'warn' : '');
+  var stateCls = d.state==='Transmitting' ? 'good' : (/^(Scanning|Producing|Preparing)/.test(d.state || '') ? 'warn' : '');
   var pl = d.pause_label;
   var tip = pl ? (pl.detail || '') + (pl.code ? ' [' + pl.code + ']' : '') : '';
   return '<span class="stat"' + (tip ? ' title="' + esc(tip) + '"' : '') + '>State: <span class="' + stateCls + '">' +
@@ -3852,6 +4476,17 @@ function todayHtml(d){
          d.upload_success[0].toLocaleString() + ' upload' + (d.upload_success[0] === 1 ? '' : 's') +
          (d.upload_success[1] ? ', ' + d.upload_success[1] + ' retried' : '') +
          ', ' + sk + ' skipped</span>';
+}
+// Data sent by day, from the client's transmit logs. The tooltip has every day.
+function sentHtml(u){
+  if(!u) return '';
+  function size(r){ return r.size_str == null ? 'no reading' : r.size_str + (r.partial ? ' (partly seen)' : ''); }
+  var tip = 'Data sent to Backblaze, from the client&#39;s transmit logs.&#10;' + u.days.map(function(r){
+    return esc(r.label + ': ' + size(r)); }).join('&#10;');
+  return '<span class="stat" title="' + tip + '">Uploaded: ' + esc(size(u.days[0])) + ' today, ' +
+    esc(size(u.days[1])) + ' yesterday' +
+    (u.total_str == null ? '' : ', ' + esc(u.total_str) + ' in 7 days') +
+    (u.average_str == null ? '' : ' <span class="dim">(' + esc(u.average_str) + ' a day)</span>') + '</span>';
 }
 // Percent complete by day, one sample a day, as a small line.
 function progressSvg(hist){
@@ -3967,7 +4602,13 @@ async function tick(){
     // expires the poll leaves the strip alone instead of wiping it unread.
     if(Date.now() >= errHoldUntil) document.getElementById('err').style.display='none';
     var pb = document.getElementById('pause-btn');
-    pb.style.display = 'inline-block';
+    // Before the sign-in there is no backup, so its readings are zeros that say
+    // nothing and there is nothing to pause. Memory and swap are still true.
+    var pending = setupPending(d.setup);
+    showSetup(d.setup);
+    document.getElementById('panel-uploading').hidden = pending;
+    document.getElementById('panel-recent').hidden = pending;
+    pb.style.display = pending ? 'none' : 'inline-block';
     // Nothing is set optimistically. While a request is in flight the label is
     // left as it was, and the next poll reports what the client did.
     if(!pauseBusy){
@@ -4016,12 +4657,12 @@ async function tick(){
     rateHistory.push(d.rate_mb);
     if(rateHistory.length > 40) rateHistory.shift();
 
-    document.title = 'BB64 \u2022 ' + d.rate_str + ' \u2022 ' + (d.backup ? d.backup.pct+'%' : d.state);
+    document.title = pending ? 'BB64 \u2022 Not signed in'
+                   : 'BB64 \u2022 ' + d.rate_str + ' \u2022 ' + (d.backup ? d.backup.pct+'%' : d.state);
     lastState = d.state;
     updateFavicon(d.state);
 
     var rateCls = d.rate_mb>=1 ? 'good' : (d.rate_mb>0.05 ? 'warn' : 'bad');
-    var stateCls = d.state==='Transmitting' ? 'good' : (['Scanning','Preparing'].includes(d.state) ? 'warn' : '');
     // Each entry is [key, html]. The key is what the settings dialog switches
     // off, so a row that ends up empty is dropped rather than left as a label
     // with nothing after it.
@@ -4068,6 +4709,9 @@ async function tick(){
                   (d.upload_success[1] ? ' <span class="dim">('+d.upload_success[1]+' retried)</span>' : '') +
                   '</span>' : ''],
         ['week', uploadStripHtml(d.upload_history)],
+        ['sent', sentHtml(d.uploaded)],
+        ['lastup', d.uploaded && d.uploaded.last_str != null ? '<span class="stat" title="Since a push last ' +
+                  'finished, from the transmit logs.">Last upload: ' + esc(d.uploaded.last_str) + ' ago</span>' : ''],
         ['today', todayHtml(d)],
         ['compression', d.compress_saved ? '<span class="stat dim">Compression saved: '+esc(d.compress_saved)+'</span>' : ''],
         ['clientest', d.perf ? '<span class="stat dim" title="Measured by the Backblaze client itself. ' +
@@ -4086,6 +4730,7 @@ async function tick(){
       ]]
     ];
     var OWN_LINE = {backup: true, drives: true};
+    if(pending) rows = rows.filter(function(row){ return row[0] === 'System'; });
     var grid = document.getElementById('status-grid');
     grid.innerHTML = rows.map(function(row){
       // The backup gauge and the drive bars each take a line of their own. In
@@ -4097,6 +4742,7 @@ async function tick(){
       return '<div class="srow"><span class="srow-label">'+row[0]+'</span>' +
              '<span class="srow-items">'+items+'</span></div>';
     }).join('');
+    document.getElementById('panel-status').hidden = pending && !grid.innerHTML;
 
     var up = document.getElementById('uploading');
     document.getElementById('uploading-title').textContent = d.files.length
@@ -4297,8 +4943,9 @@ class Handler(BaseHTTPRequestHandler):
     # HTTP/1.1 so a consumer polling every couple of seconds reuses one
     # connection instead of opening a fresh one each time. This is only safe
     # because every response here carries a Content-Length, including the
-    # bodyless ones. Without it a client waits for a body that never comes and
-    # the reused connection desynchronises.
+    # bodyless ones, and do_POST takes the request's body before it answers.
+    # Without the first a client waits for a body that never comes, and without
+    # the second a body left unread is taken for the next request.
     protocol_version = "HTTP/1.1"
 
     # A keep-alive connection that goes quiet, or one that never sends a request
@@ -4333,6 +4980,34 @@ class Handler(BaseHTTPRequestHandler):
             self._json(413, {"error": "request body too large"})
             return None
         return n
+
+    def _take_body(self):
+        """Read the body into self._raw before anything is answered.
+
+        Many answers never look at the body. A length that is refused is left
+        for _body_length() to answer where the route asks for it, so that what
+        an unauthenticated caller is told does not change, and the connection
+        is closed after it because the body is still on it.
+        """
+        self._raw = b""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if not 0 <= n <= self.MAX_BODY or self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            return
+        try:
+            self._raw = self.rfile.read(n) if n else b""
+        except OSError:
+            self._raw = None         # not JSON, so the route answers 400
+            self.close_connection = True
+
+    def _json_body(self):
+        """The body taken by _take_body(), parsed. ValueError when it is not JSON."""
+        if self._raw is None:
+            raise ValueError("the body did not arrive")
+        return json.loads(self._raw or "{}")
 
     def _cors(self, path):
         """Echo the origin back when it is on the list. Never a wildcard, and
@@ -4477,6 +5152,11 @@ class Handler(BaseHTTPRequestHandler):
         self._cors(urlsplit(self.path).path)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-store")
+        # nginx buffers a proxied response until it is complete, and this one
+        # never is: through port 5800 a consumer received nothing at all, not
+        # even the status line. This header turns buffering off for this
+        # response alone.
+        self.send_header("X-Accel-Buffering", "no")
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
@@ -4488,6 +5168,11 @@ class Handler(BaseHTTPRequestHandler):
                 with _events_cv:
                     _events_cv.wait_for(lambda: _events_seq != last_seq, timeout=15)
                     last_seq = _events_seq
+                # The key was checked when the stream opened, and a stream can
+                # outlive it. Revoking a key, its expiry and the API switch all
+                # have to end a stream that is already running.
+                if not bbapi.verify(self._presented, "read")[0]:
+                    return
                 with _lock:
                     api = _latest_api
                 if not api.get("ok"):
@@ -4551,13 +5236,15 @@ class Handler(BaseHTTPRequestHandler):
         if not bbtools.available(name):
             self._json(503, {"schema": bbapi.SCHEMA, "error": "%s is not present in this image" % name})
             return
-        n = self._body_length()
-        if n is None:
+        if self._body_length() is None:
             return
         try:
-            body = json.loads(self.rfile.read(n) or "{}") if n else {}
-        except (ValueError, OSError):
+            body = self._json_body()
+        except ValueError:
             self._json(400, {"schema": bbapi.SCHEMA, "error": "bad request body"})
+            return
+        if not isinstance(body, dict):
+            self._json(400, {"schema": bbapi.SCHEMA, "error": "the request body must be a JSON object"})
             return
         opts = body.get("options") or []
         if not isinstance(opts, list) or not all(isinstance(o, str) for o in opts):
@@ -4593,13 +5280,12 @@ class Handler(BaseHTTPRequestHandler):
         # reply is still recognisably the same contract. Unknown names are
         # ignored instead of raising an error, so a consumer built against a
         # newer container does not break on an older one that lacks a field.
-        q = urlsplit(self.path).query
-        m = re.search(r'(?:^|&)fields=([^&]*)', q)
-        if m:
-            want = {f.strip() for f in m.group(1).split(",") if f.strip()}
-            if want:
-                want |= {"schema", "ok", "error"}
-                payload = {k: v for k, v in payload.items() if k in want}
+        # Decoded first: most HTTP libraries send the comma as %2C.
+        asked = parse_qs(urlsplit(self.path).query).get("fields", [])
+        want = {f.strip() for v in asked for f in v.split(",") if f.strip()}
+        if want:
+            want |= {"schema", "ok", "error"}
+            payload = {k: v for k, v in payload.items() if k in want}
         self._json(200, payload)
 
     def _api_client(self):
@@ -4619,13 +5305,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json(503, {"schema": bbapi.SCHEMA,
                              "error": "bzcli is not present in this image"})
             return
-        n = self._body_length()
-        if n is None:
+        if self._body_length() is None:
             return
         try:
-            body = json.loads(self.rfile.read(n) or "{}") if n else {}
-        except (ValueError, OSError):
+            body = self._json_body()
+        except ValueError:
             self._json(400, {"schema": bbapi.SCHEMA, "error": "bad request body"})
+            return
+        if not isinstance(body, dict):
+            self._json(400, {"schema": bbapi.SCHEMA, "error": "the request body must be a JSON object"})
             return
         key = str(body.get("key") or "").strip()
         try:
@@ -4729,7 +5417,7 @@ class Handler(BaseHTTPRequestHandler):
         if not bbctl.available():
             self._json(503, {"schema": bbapi.SCHEMA, "error": "bzcli is not present"})
             return
-        ok, msg = bbctl.run(name)
+        ok, msg = _control(name)
         # Anything that changes the system is recorded with the key that asked for
         # it. The public id only, never the secret. Reads are not logged, because
         # they are constant and would bury this.
@@ -4747,6 +5435,10 @@ class Handler(BaseHTTPRequestHandler):
         # to confirm, and every fresh container would be advertising it.
         if not bbapi.live():
             self.send_response(404)
+            # Switched off with a key in hand, a page on an allowed origin has
+            # to be able to read the answer. With no key, nothing extra is sent.
+            if bbapi.active():
+                self._cors(path)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return True
@@ -4770,12 +5462,14 @@ class Handler(BaseHTTPRequestHandler):
             sys.stderr.write("bb-monitor-web: api/v1 auth failed%s\n"
                              % (" for key %s" % kid if kid else ""))
             self.send_response(401)
+            self._cors(path)
             self.send_header("WWW-Authenticate", 'Bearer realm="bb64"')
             self.send_header("Content-Length", "0")
             self.end_headers()
             return True
         bbapi.touch(kid)
         self._kid = kid
+        self._presented = presented
         if handler is None:
             self._json(404, {"schema": bbapi.SCHEMA, "error": "no such endpoint"})
         else:
@@ -4813,6 +5507,11 @@ class Handler(BaseHTTPRequestHandler):
                                 for n in bbapi.ORDER],
                 "groups": {g: list(m) for g, m in bbapi.GROUPS.items()}})
             return True
+        if path == "/manage/installer":
+            # Looked up now rather than taken from the last snapshot, so that the
+            # button on the Tools tab goes as soon as it has nothing to offer.
+            self._json(200, {"schema": bbapi.SCHEMA, "setup": bbdata.setup_state()})
+            return True
         if path == "/manage/tools":
             self._json(200, {"schema": bbapi.SCHEMA, "build": BUILD_LABEL,
                              "tools": bbtools.describe()})
@@ -4822,8 +5521,7 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if path == "/manage/quiet":
             conf = bbquiet.load()
-            self._json(200, {"schema": bbapi.SCHEMA, "config": conf,
-                             "state": _quiet.state(conf), "days": list(bbquiet.DAYS)})
+            self._json(200, dict(_quiet_body(conf), days=list(bbquiet.DAYS)))
             return True
         if path == "/manage/watchdog":
             self._json(200, dict(bbrecover.state(), schema=bbapi.SCHEMA))
@@ -4862,6 +5560,7 @@ class Handler(BaseHTTPRequestHandler):
                 limits = _latest.get("rate_limits")
             self._json(200, {"schema": bbapi.SCHEMA,
                              "available": bbconfig.available(),
+                             "signed_in": bbdata.signed_in(),
                              "client": client_reading(),
                              "settings": bbconfig.describe() if bbconfig.available() else [],
                              "rate_limits": limits})
@@ -4919,10 +5618,12 @@ class Handler(BaseHTTPRequestHandler):
             # /manage/skipped name answers the same, for anything that kept it.
             with _lock:
                 snap = _latest
+            snap = fresh_dismissals(snap)
             self._json(200, {"schema": bbapi.SCHEMA,
                              "ok": snap.get("ok", False), "error": snap.get("error"),
                              "state": snap.get("state"), "clock": snap.get("clock"),
                              "build": snap.get("build_label"),
+                             "setup": snap.get("setup"),
                              "health": snap.get("health") or [],
                              # The Status tab draws the encryption, cluster and
                              # per-drive panel from this, so it travels with the
@@ -4937,13 +5638,15 @@ class Handler(BaseHTTPRequestHandler):
                              "pause_label": snap.get("pause_label"),
                              "inherit": snap.get("inherit"),
                              "milestones": snap.get("milestones"),
-                             "quiet": _quiet.state(),
+                             "uploaded": snap.get("uploaded"),
+                             "quiet": dict(_quiet_state(), clock=bbquiet.clock()),
                              "timeline": timeline()})
             return True
         return False
 
     def do_POST(self):
         path = urlsplit(self.path).path
+        self._take_body()
         # Key auth, so no same-origin guard here. That guard exists for /manage/,
         # which rides the browser session a cross-site post could borrow.
         if self._api_v1("POST", path):
@@ -4955,15 +5658,52 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not self._guard():
             return
-        n = self._body_length()
-        if n is None:
+        if self._body_length() is None:
             return
         try:
-            body = json.loads(self.rfile.read(n) or "{}") if n else {}
-        except (ValueError, OSError):
+            body = self._json_body()
+        except ValueError:
             self._json(400, {"error": "bad request body"})
             return
+        if not isinstance(body, dict):
+            self._json(400, {"error": "the request body must be a JSON object"})
+            return
+        try:
+            self._manage_post(path, body)
+        except (ConnectionError, TimeoutError):
+            raise       # the browser went away, so there is no one to answer
+        except OSError as exc:
+            # A store that cannot be written still needs an answer, or the page
+            # sees only a dropped connection.
+            sys.stderr.write("bb-monitor-web: %s failed: %s\n" % (path, exc))
+            self._json(500, {"error": str(exc)})
+        except (AttributeError, KeyError, OverflowError, TypeError):
+            # A field of the wrong kind, such as a number for a label. Left to
+            # escape, it closed the connection with no answer at all. Logged
+            # whole, in case the fault is here and not in the request.
+            sys.stderr.write("bb-monitor-web: %s: %s" % (path, traceback.format_exc()))
+            self._json(400, {"error": "malformed request"})
 
+    def _settings_file(self, body):
+        """(doc, passphrase, sections) for the preview and the import, or None
+        once a refusal has been sent. No sections given means all of them. An
+        empty list is refused, because it is what a page with every box cleared
+        sends, and it used to be read as all of them too."""
+        doc, sections = body.get("doc"), body.get("sections")
+        wrong = None
+        if not isinstance(doc, dict):
+            wrong = "the file did not parse as a settings file"
+        elif sections is not None and not isinstance(sections, list):
+            wrong = "sections must be a list"
+        elif sections == []:
+            wrong = "no sections were chosen"
+        if wrong:
+            self._json(400, {"error": wrong})
+            return None
+        return (doc, str(body.get("passphrase") or "") or None,
+                None if sections is None else [str(s) for s in sections])
+
+    def _manage_post(self, path, body):
         if path.startswith("/manage/tools/clear/"):
             # Before the run route, which would otherwise read "clear/<name>" as
             # a tool name and answer 404.
@@ -5003,6 +5743,20 @@ class Handler(BaseHTTPRequestHandler):
             st["joined_existing"] = joined
             self._json(202, st)
             return
+        if path == "/manage/installer":
+            # Leaves a request and starts nothing. startapp.sh acts on it, after
+            # checking for itself that nobody has signed in.
+            try:
+                ok, said = bbinstaller.ask()
+            except OSError as exc:
+                sys.stderr.write("bb-monitor-web: the installer could not be asked for: %s\n" % exc)
+                self._json(500, {"schema": bbapi.SCHEMA,
+                                 "error": "The installer could not be asked for. Restart the container to run it again."})
+                return
+            sys.stderr.write("bb-monitor-web: web session asked for the installer: %s\n" % said)
+            self._json(202 if ok else 409, {"schema": bbapi.SCHEMA, "ok": ok, "detail": said}
+                       if ok else {"schema": bbapi.SCHEMA, "error": said})
+            return
         if path == "/manage/report":
             if not bbreport.available():
                 self._json(503, {"error": "bb-report is not present in this image"})
@@ -5037,7 +5791,7 @@ class Handler(BaseHTTPRequestHandler):
             if not bbctl.available():
                 self._json(503, {"error": "bzcli is not present"})
                 return
-            ok, msg = bbctl.run(name)
+            ok, msg = _control(name)
             sys.stderr.write("bb-monitor-web: web session ran %s: %s\n"
                              % (name, "ok" if ok else "failed, " + msg))
             self._json(200 if ok else 502, {"action": name, "ok": ok, "detail": msg})
@@ -5108,7 +5862,26 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._json(400, {"error": str(exc)})
                 return
-            self._json(200, {"schema": bbapi.SCHEMA, "config": conf, "state": _quiet.state(conf)})
+            self._json(200, _quiet_body(conf))
+            return
+        if path in ("/manage/quiet/skip", "/manage/quiet/pause", "/manage/quiet/undo"):
+            # Asked for once, so none of it is written to the schedule. The poll
+            # loop acts on it within a couple of seconds.
+            what, note = path.rsplit("/", 1)[1], None
+            try:
+                if what == "skip":
+                    _quiet.skip()
+                elif what == "undo":
+                    _quiet.undo(body.get("what"))
+                else:
+                    now = time.time()
+                    if _quiet.pause_until(bbquiet.asked_until(body, now), now=now):
+                        note = "The skipped window is no longer skipped, because this pause covers some of it."
+            except ValueError as exc:
+                self._json(400, {"error": str(exc)})
+                return
+            sys.stderr.write("bb-monitor-web: web session: quiet hours %s\n" % what)
+            self._json(200, dict(_quiet_body(bbquiet.load()), note=note))
             return
         if path == "/manage/doctor":
             try:
@@ -5203,7 +5976,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/manage/notices/dismiss":
             # The key is checked in bbdismiss against a pattern that admits only
-            # a bare kind or one drive, so nothing from the
+            # a bare kind, one drive or one wait, so nothing from the
             # request reaches a file name however it is spelt. The text is
             # stored only so the Settings list can say what was dismissed.
             key = str(body.get("key") or "")
@@ -5234,18 +6007,30 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(200, doc)
             return
-        if path == "/manage/settings/import":
-            doc = body.get("doc")
-            if not isinstance(doc, dict):
-                self._json(400, {"error": "the file did not parse as a settings file"})
-                return
-            sections = body.get("sections")
-            if sections is not None and not isinstance(sections, list):
-                self._json(400, {"error": "sections must be a list"})
+        if path == "/manage/settings/preview":
+            # A route of its own and not a flag on the import, so that a flag
+            # lost on the way cannot turn a look at a file into an import of it.
+            asked = self._settings_file(body)
+            if asked is None:
                 return
             try:
-                report = bbsettings.import_(doc, str(body.get("passphrase") or "") or None,
-                                            sections=[str(s) for s in sections] if sections else None)
+                report = bbsettings.preview(*asked)
+            except ValueError as exc:
+                self._json(400, {"error": str(exc)})
+                return
+            self._json(200, dict(report, schema=bbapi.SCHEMA, ok=True))
+            return
+        if path == "/manage/settings/import":
+            asked = self._settings_file(body)
+            if asked is None:
+                return
+            try:
+                report = bbsettings.import_(*asked)
+            except bbsettings.Stopped as exc:
+                # Not a 400: the file was sound, and part of it is in place.
+                sys.stderr.write("bb-monitor-web: settings import stopped at %s\n" % exc)
+                self._json(500, {"error": str(exc), "applied": exc.applied})
+                return
             except ValueError as exc:
                 self._json(400, {"error": str(exc)})
                 return
@@ -5352,7 +6137,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/status":
             with _lock:
-                payload = json.dumps(_latest).encode("utf-8")
+                snap = _latest
+            payload = json.dumps(fresh_dismissals(snap)).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
@@ -5418,6 +6204,8 @@ def main():
                                  else "%.1f ms via %s" % (ms, peer)))
         return
 
+    # This service is the one that follows the transmit logs: see bbdata.UPLOADS.
+    bbdata.UPLOADS_OWNER = True
     threading.Thread(target=_loop, daemon=True).start()
     threading.Thread(target=bbupdate.loop, args=(_fire_update,), daemon=True).start()
 

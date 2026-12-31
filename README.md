@@ -23,10 +23,12 @@ Image: [allornothing/backblaze-personal](https://hub.docker.com/r/allornothing/b
 | `/config` | `/mnt/user/appdata/backblaze-personal` | Wine and the Backblaze install |
 | `/drive_d` to `/drive_g` | none | Folders to back up. They show up as D: to G: in Backblaze |
 
+To protect your files, you can map a drive read-only and map its `.bzvol` folder again as read-write. Backblaze has to be able to write to that folder.
+
 Tips: map folders that hold files, not a ZFS pool's root, since the client won't cross a mount point. Use `/mnt/cache/appdata/...` for `/config` if you can.
 
 Open `http://<server>:5800` and sign in to your Backblaze account. Setting a web login and password is a good idea.
 
 ## Help
 
-Setup and maintenance notes are in `docs/`. For anything else, [open an issue](https://github.com/AllorNothingHQ/backblaze-personal/issues). The [upstream project](https://github.com/iamfoz/backblaze-64-personal-wine-container) documents everything this fork doesn't change.
+Setup and maintenance notes are in `docs/`: every variable is in [docs/settings.md](docs/settings.md), and common problems are in [docs/troubleshooting.md](docs/troubleshooting.md). For anything else, [open an issue](https://github.com/AllorNothingHQ/backblaze-personal/issues). The [upstream project](https://github.com/iamfoz/backblaze-64-personal-wine-container) documents everything this fork doesn't change.

@@ -33,8 +33,8 @@ monitor, status and settings dashboard beside it. This is a fork of iamfoz/backb
 Container tab that changes every setting below from the browser, update notices for the image, Wine and the
 Backblaze client, and a template that exposes every option.
 
-Not affiliated with or supported by Backblaze. The container needs read-write access to what it backs up: Backblaze writes
-a .bzvol folder into the root of every drive. Map each folder you want protected to /drive_d, /drive_e and so on.
+Not affiliated with or supported by Backblaze. Backblaze has to be able to write to the .bzvol folder it keeps in the root of
+every drive; the rest of a drive can be read-only. Map each folder you want protected to /drive_d, /drive_e and so on.
 
 Image tags (edit the Repository field to switch): latest = WineHQ stable on Ubuntu 26.04, pins client 10.0.1.1069; latest-patched = the
 fork's patched Wine, fixes on, follows the newest client; beta = patched Wine with the performance patches on, weekly;
@@ -178,8 +178,9 @@ def build():
              "Must survive restarts. Back this folder up.", typ="Path", display="always", required=True, mode="rw"))
     for letter, shown in (("d", "always"), ("e", "advanced"), ("f", "advanced"), ("g", "advanced")):
         w(config("Backup Source (Drive %s)" % letter.upper(), "/drive_%s/" % letter, "",
-                 "Optional: a host folder to back up as drive %s:. Must be read-write: Backblaze creates a .bzvol folder in the "
-                 "drive's root. For more drives add another Path with Container Path /drive_h/ and so on up to /drive_z/." % letter.upper(),
+                 "Optional: a host folder to back up as drive %s:. Backblaze has to be able to write to the .bzvol folder it "
+                 "keeps in the drive's root. To protect your files, make this path Read Only and add a second, Read/Write path for "
+                 "that .bzvol folder. For more drives add another Path with Container Path /drive_h/ and so on up to /drive_y/." % letter.upper(),
                  typ="Path", display=shown, mode="rw"))
     w("")
     by_group = {}

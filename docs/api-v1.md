@@ -11,9 +11,10 @@ a browser cannot complete a login. A key protects the API instead.
 
 ## Turning it on and off
 
-There is no separate switch. The API is active exactly when one key exists and you have not
-revoked it. Until then it answers `404` on every path. A container that nobody has
-configured does not show that the API is present.
+The API is active when at least one key exists that is not revoked or expired, and the
+switch on the API tab is on, which it is unless you turn it off. Otherwise the API answers
+`404` on every path. A container that nobody has configured does not show that the API is
+present.
 
 Create a key from the **API** tab of the web interface, or from a terminal:
 
@@ -24,7 +25,7 @@ docker exec <container> bb-apikey create --label "status display" --scope read
 The container prints the secret one time and stores only a SHA-256 of it. If you lose the
 secret, revoke the key and create another. `bb-apikey list` shows the keys that exist,
 `bb-apikey revoke <id>` revokes one key, and `bb-apikey permissions` prints the permissions
-that you can grant.
+that you can grant. `create` and `list` say so when the API is switched off.
 
 `--scope` is repeatable. Pass `--all` instead to grant every permission that is currently
 available, skipping any that are reserved for a future release. `--expires-days N` makes the
@@ -47,10 +48,18 @@ anywhere.
 | Response | Meaning |
 |---|---|
 | `200` | The request succeeded. |
-| `401` | The key is missing, malformed, or revoked, or it does not hold the permission for this endpoint. |
-| `404` | No key exists at all, or the endpoint does not exist. |
+| `202` | A report or a tool run started, or your request joined one that was already running. |
+| `400` | The request body is malformed, or it holds a value or an option that the API does not accept. |
+| `401` | The key is missing, malformed, revoked, or expired, or it does not hold the permission for this endpoint. |
+| `403` | The tool option also needs `diagnose:repair`. |
+| `404` | No active key exists, the API is switched off, or the endpoint, job or link does not exist. |
+| `413` | The request body is larger than 1,000,000 bytes. |
 | `502` | The API tried the action, and the client reported a failure. |
 | `503` | The client's tool is not present in the container. |
+
+A `401`, and a `404` because no active key exists or the API is switched off, have an empty
+body. Every other error has a JSON body that says what went wrong: in `detail` when a
+control action fails, and in `error` otherwise.
 
 `401` covers a wrong key and a correct key without the necessary permission, so a
 key learns nothing about the permissions that it does not hold.
@@ -60,6 +69,86 @@ key learns nothing about the permissions that it does not hold.
 When a live key exists, the API tab shows a switch. Off, every path answers 404 and the
 keys are kept. On, they work again at once. Use it to stop the API for a while without
 making every consumer a new key afterwards.
+
+## Ready-made examples
+
+When you create a key on the API tab, the page shows these three beside it with your address
+and the key already filled in. They need the `read` permission. The page makes them itself and
+keeps nothing, so copy what you want before you leave it.
+
+They are written for `https` with the container's own certificate, which is self-signed. Each
+has one setting that accepts it, and you can leave that out if your certificate is trusted.
+For plain `http`, change the scheme and leave the setting out as well. The key then travels
+unencrypted.
+
+A command line:
+
+```
+# -k accepts a self-signed certificate, which this container makes for itself. Leave it out if yours is trusted.
+curl -k -H "Authorization: Bearer bb64_1a2b3c4d_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "https://<host>:<port>/api/v1/status"
+```
+
+Home Assistant, as five sensors from one request. A sensor with no figure yet shows as
+unavailable:
+
+```yaml
+# For configuration.yaml. If it has a rest: section already, add the list item to that one.
+rest:
+  - resource: "https://<host>:<port>/api/v1/status?fields=state,backup,rate_bytes_per_sec"
+    scan_interval: 60
+    # Accepts the self-signed certificate. Leave it out if yours is trusted.
+    verify_ssl: false
+    headers:
+      Authorization: "Bearer bb64_1a2b3c4d_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    sensor:
+      - name: "Backblaze state"
+        unique_id: backblaze_state
+        value_template: "{{ value_json.state | default('unknown', true) }}"
+      - name: "Backblaze backed up"
+        unique_id: backblaze_percent
+        value_template: "{% set b = value_json.backup | default({}, true) %}{{ b.pct }}"
+        availability: "{% set b = value_json.backup | default({}, true) %}{{ b.pct is number }}"
+        unit_of_measurement: "%"
+        state_class: measurement
+      - name: "Backblaze upload rate"
+        unique_id: backblaze_rate
+        value_template: "{{ value_json.rate_bytes_per_sec }}"
+        availability: "{{ value_json.rate_bytes_per_sec is number }}"
+        unit_of_measurement: "B/s"
+        device_class: data_rate
+        state_class: measurement
+      - name: "Backblaze remaining"
+        unique_id: backblaze_remaining
+        value_template: "{% set b = value_json.backup | default({}, true) %}{{ [b.total_bytes - b.done_bytes, 0] | max if b.total_bytes is number and b.done_bytes is number else none }}"
+        availability: "{% set b = value_json.backup | default({}, true) %}{{ b.total_bytes is number and b.done_bytes is number }}"
+        unit_of_measurement: "B"
+        device_class: data_size
+        state_class: measurement
+      - name: "Backblaze files remaining"
+        unique_id: backblaze_files_remaining
+        value_template: "{% set b = value_json.backup | default({}, true) %}{{ b.remaining_files }}"
+        availability: "{% set b = value_json.backup | default({}, true) %}{{ b.remaining_files is number }}"
+        unit_of_measurement: "files"
+        state_class: measurement
+```
+
+Prometheus:
+
+```yaml
+# For prometheus.yml. If it has scrape_configs: already, add the list item to that one.
+scrape_configs:
+  - job_name: backblaze
+    scheme: https
+    metrics_path: "/api/v1/metrics"
+    authorization:
+      type: Bearer
+      credentials: "bb64_1a2b3c4d_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    tls_config:
+      # Accepts the self-signed certificate. Leave it out if yours is trusted.
+      insecure_skip_verify: true
+    static_configs:
+      - targets: ["<host>:<port>"]
+```
 
 ## Permissions
 
@@ -74,7 +163,7 @@ includes another one.
 | `control:pause` | Pause a running backup. |
 | `report` | Generate and download a diagnostic bundle. |
 | `diagnose` | Run `bb-doctor`, `bb-health` and `bb-version` and read their output. |
-| `diagnose:repair` | Also switch on `bb-doctor --fix`, which changes files in the prefix. Grant `diagnose` with it. |
+| `diagnose:repair` | Also switch on `bb-doctor --fix`, which changes files in the prefix. It admits a key to every tool on its own. |
 | `configure` | Change the backup client's settings: threads, throttle, and the like. Not the file selection, the exclusions or the schedule. |
 
 `control` is a shorthand for both control operations. The container expands the shorthand
@@ -96,6 +185,9 @@ Every response also carries `schema` and `ok`:
 ```
 curl -H "Authorization: Bearer <key>" "https://<host>:<port>/api/v1/status?fields=rate_bytes_per_sec,paused"
 ```
+
+The comma can be percent-encoded, as most HTTP libraries send it, and you can repeat the
+parameter.
 
 The API ignores a name that the payload does not have, and does not refuse the request. A
 consumer that you built for a newer container keeps working on an older container
@@ -139,7 +231,8 @@ Both return:
 
 A pause is cooperative. The API asks the client to stop, and it does not touch the client's
 process. The API never stops a process by force. To end a pause, start a backup. There
-is no separate resume.
+is no separate resume. If quiet hours are on, or a pause until a chosen time is set on the
+Settings or Status tab, `backup-now` ends that pause too. The backup then runs until the next window.
 
 A pause does stop the uploads. Measured on a live backup: 8 transfers completed in the
 minute before the pause, and none at all in the two minutes after. The transfers started
@@ -212,8 +305,9 @@ support thread. No file names.
 
 Requires `read`. The numbers in the status payload in Prometheus text format, as gauges
 with a `bb64_` prefix: rate, threads, pause, progress, ETA, scan, memory, swap, RTT,
-skipped files, each health warning as `bb64_health_warning{kind="..."}` (the kinds are `frozen`, `filecheck`, `stale`, `skipped`, `licence`, `renewal` and `lostlock`, the last raised when the client loses its four-hour lock on every pass, seen with client 10.0.3.1075 under Wine), today's uploads
-and retries, compression saved, days since a completed pass.
+skipped files, each health warning as `bb64_health_warning{kind="..."}`, today's uploads
+and retries, bytes uploaded today, the time of the last upload, compression saved, days since a completed pass. The kinds are the ones that
+[`health`](#health) lists.
 
 `bb64_health_warning` reads 1 only while the warning is raised and has not been dismissed:
 an alert on a state somebody has already looked at and accepted would fire for as long as
@@ -246,10 +340,10 @@ whether each is present. `can_repair` says whether the presented key holds
 
 ### `POST /api/v1/tools/<name>`
 
-Requires `diagnose`. `<name>` is `doctor`, `health` or `version`. The body may carry
-`{"options": ["fix"]}`. An option that changes files also requires `diagnose:repair`, and
-the API answers 403 without it. One run per tool at a time. A second request joins the run
-with `joined_existing: true`. Returns the job.
+Requires `diagnose` or `diagnose:repair`. `<name>` is `doctor`, `health` or `version`. The
+body may carry `{"options": ["fix"]}`. An option that changes files requires
+`diagnose:repair`, and the API answers 403 without it. One run per tool at a time. A second
+request joins the run with `joined_existing: true`. Returns the job.
 
 `bb-doctor` output can name drives and directories, and `read:files` gates those
 everywhere else in this API. A key that holds `diagnose` but not `read:files` still gets a
@@ -295,16 +389,33 @@ format it for the consumer's locale.
 | `time` | int | When the container took this snapshot, epoch seconds. |
 | `poll_interval_seconds` | number | How often the container refreshes. A faster poll gives nothing more. |
 | `state` | string | What the client reports it is doing. It reads `Paused` during a pause, and `Checking` while the client re-checks files it has already sent, when nothing is being uploaded and no thread runs. |
+| `setup` | object, null | How far the first sign-in has got. See below. `null` before the first reading. |
 | `paused` | bool | Whether a backup is paused. Use this field to draw a pause button. |
 | `threads` | int | Upload threads currently running. |
 | `rate_bytes_per_sec` | int | Current upload rate. |
 | `session_bytes` | int | Uploaded since this container started. |
 | `chunks_last_minute` | int | Chunks completed in the last 60 seconds. |
 | `uptime_seconds` | int | How long the monitor has been running. |
-| `skipped_files` | int, null | Files that the client has stopped trying to back up. It does not queue them and does not retry them, so a value above zero means that data is unprotected. |
+| `skipped_files` | object, null | How many files the client has stopped trying to back up. See below. |
+| `skipped_list` | object, null | Those files by name. See below. Always `null` without `read:files`. |
 | `last_backup_days` | number, null | Days since a backup completed. |
 | `upload_pod` | string, null | The storage host in use. |
 | `compress_saved_bytes` | int, null | Bytes saved by compression. |
+
+### `setup`
+
+Whether anybody has signed in to Backblaze yet. Before that, `state` reads `Idle` and the
+figures are zeros, as they do for a backup with nothing to do.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `signed_in` | bool | `true` once an account has been signed in. Nothing is backed up before that. |
+| `stage` | string | `installing`, `sign_in`, `closed` or `signed_in`. |
+
+- `installing`: the client is being downloaded, or a failed download is waiting to be tried again.
+- `sign_in`: Backblaze's installer is open on the desktop and asks for the account.
+- `closed`: the installer was closed before anybody signed in.
+- `signed_in`: the setup is done.
 
 ### `activity`
 
@@ -317,18 +428,42 @@ What the client is working on right now. `null` when it is doing nothing.
 | `part` | int, null | Which part of a multi-part file. |
 | `internal` | bool | `true` when the client is working on its records and not on one of your files. |
 
+### `skipped_files`, `skipped_list`
+
+Files that the client has stopped trying to back up. It does not queue them and does not
+retry them, so a `skipped_files.total` above zero means that data is unprotected. Both are
+`null` when the client's report lists no file.
+
+| Field of `skipped_files` | Type | Meaning |
+|---|---|---|
+| `total` | int | How many files. Alert on this. |
+| `top_reason` | string | The reason that most of them have, as the client names it. |
+| `reasons` | object | The count for each reason. |
+
+`skipped_list` names the files. It is always `null` without `read:files`.
+
+| Field of `skipped_list` | Type | Meaning |
+|---|---|---|
+| `total` | int | How many files the client's report names. |
+| `shown` | int | How many of them are in `files`, 500 at most. |
+| `reasons` | object | The count for each reason, over all of them. |
+| `files` | array | `{path, reason, name}` for each file, newest first. `path` is the Windows path. |
+
 ### `inherit`
 
-`null`, or `{stage, stage_label, pct, downloaded, total, clump, clumps, kbit, at, result}` while
-the client is pulling another machine identity's backup state into this one. Nothing is backed
-up until it finishes, and the counters read zero because the client has not rebuilt them. A
-reinstall that lost `bzinstall.xml` is what starts one.
+`null`, or `{stage, stage_label, failed, pct, downloaded, total, clump, clumps, kbit, at,
+result}` while the client is pulling another machine identity's backup state into this one.
+Nothing is backed up until it finishes, and the counters read zero because the client has not
+rebuilt them. A reinstall that lost `bzinstall.xml` is what starts one. `failed` is `true`
+when the client reports that the inherit finished badly.
 
 ### `pause_label`
 
 The pause as text, or `null` when not paused: `who` (`here`, `client` or `unknown`),
 `title`, `detail`, the client's `code`, `until` as epoch seconds and `until_str` as local
-`HH:MM`. `here` means the pause was set from the Monitor, this API or bzcli, and `client` means
+`HH:MM`, with the day in front when that is needed. For a pause held by quiet hours, or by a pause
+until a chosen time, `until_str` is when that ends and `until` is still the client's own deadline,
+which is set again every two hours. `here` means the pause was set from the Monitor, this API or bzcli, and `client` means
 the client paused itself, for example `ca_down_but_network_alive` when Backblaze's cluster
 authority is not answering.
 
@@ -339,7 +474,8 @@ slow cycle:
 
 | Field | Meaning |
 |---|---|
-| `licence` | `status` and `type` as Backblaze report them, plus `label` (the status in words), `expires_at`, `expires_on` and `days_left` when the status carries a date (`expires_20261004001046` is one), and `renewal_failure` and `renewal_failed` |
+| `version` | The version of the client |
+| `licence` | `status` and `type` as Backblaze report them, plus `label` (the status in words), `expires_at`, `expires_on` and `days_left` when the status carries a date (`expires_20261004001046` is one), and `renewal_failure`, `renewal_failed` and `renewal_failed_at` |
 | `encrypted` | Whether a private encryption key is set. Backblaze cannot recover a forgotten one |
 | `cluster`, `cluster_url` | The datacentre cluster this account is assigned to |
 | `safety_freeze` | Reported by the client, `not_frozen` or otherwise |
@@ -366,8 +502,13 @@ subtrees by path and `/backup/account` is not one of them.
 
 ### `GET /api/v1/client`
 
-Requires `read`. The reading above, plus the settings that can be changed with their current
-values and the client's description of each.
+Requires `read`. The reading above in `client`, plus the `settings` that can be changed with
+their current values and the client's description of each. `writable` says whether the key
+holds `configure`.
+
+```json
+{ "schema": 1, "ok": true, "client": { "version": "...", ... }, "settings": [ ... ], "writable": false }
+```
 
 ### `POST /api/v1/client`
 
@@ -388,9 +529,10 @@ it without a container restart has not been established.
 ### `per_volume`
 
 `null`, or a list of one entry per mapped drive: `guid`, `path`, `total`, `done`,
-`remaining`, `pct`, `total_files` and `remaining_files`, largest first. From the per-volume
-figures in the client's total and remaining files. `path` falls back to the head of the
-volume guid when the client records no mount path for it.
+`remaining`, `pct`, `total_files`, `remaining_files` and `detached`, in order of drive
+letter. `detached` is `true` for an older volume whose letter another one has since taken.
+From the per-volume figures in the client's total and remaining files. `path` falls back to
+the head of the volume guid when the client records no mount path for it.
 
 Without `read:files`, `guid` is dropped from every row (a stable identifier for the
 machine), and `path` is reduced to a bare drive letter such as `D:`, or `null` when the
@@ -416,7 +558,8 @@ against. On a live container `observed` has been seen above it.
 ### `milestones`
 
 `null`, or a list of `{key, label, at}` for milestones passed within the last week: `pct25`,
-`pct50`, `pct75` and `tb1`, the first terabyte. Each appears once, for a week.
+`pct50`, `pct75` and `tb1`, the first terabyte. Each appears once, for a week. One that the
+backup had already passed when the container first saw it is not listed.
 
 ### `progress_history`
 
@@ -444,7 +587,7 @@ Overall progress. `null` before the client has reported totals.
 | `done_bytes` / `total_bytes` | int | Uploaded, and selected for backup. |
 | `pct` | number | Percentage complete. |
 | `done_files` / `total_files` / `remaining_files` | int, null | File counts. |
-| `eta_seconds` | int, null | Estimate, weighted by completed transfers. |
+| `eta_seconds` | number, null | Estimate, weighted by completed transfers. `null` until there is something to base one on, and once nothing has been uploaded for an hour. |
 | `eta_date` | string, null | The same estimate as a calendar date, e.g. `17 Feb 2027`. The resolution is one day, because an estimate from a moving average is not accurate to the hour. |
 | `eta_samples` | int | How many completed transfers the estimate rests on. A low number means a rough estimate. |
 
@@ -504,12 +647,27 @@ An array, empty when nothing is wrong. Each entry:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `kind` | string | Machine-readable category. |
+| `kind` | string | Machine-readable category, one of the kinds below. |
 | `text` | string | Human-readable description. |
-| `key` | string | The key that dismisses this warning. The same as `kind` for a health entry. |
+| `key` | string | The key that dismisses this warning. The same as `kind`, except for `noupload`: its key is `noupload:` and the epoch second that the wait for an upload began, so a dismissal covers one wait and not the next. |
 | `dismissed` | boolean | True when somebody has dismissed it in the web interface, or its kind is hidden there. |
 | `hidden` | boolean | True when this kind of warning is switched off on the Settings tab. |
 | `critical` | boolean | True for a warning that cannot be dismissed or hidden: a safety freeze, and passes losing the four-hour lock. |
+
+| `kind` | Raised when |
+|---|---|
+| `frozen` | Backblaze has frozen the backup. |
+| `lostlock` | The client loses its four-hour lock on every pass, so no pass completes. Seen with client 10.0.3.1075 under Wine. |
+| `scanstop` | The scanner cannot open a directory. That disk's file list ends there, and files after it are not backed up. |
+| `stale` | No backup has completed within the limit in the client's settings. |
+| `noupload` | Files are waiting and nothing has been uploaded for three hours. Not raised while the backup is paused (quiet hours included), scanning, inheriting a backup state, re-checking files Backblaze already holds, caught up, set to a schedule other than continuous, or held up by a `frozen`, `lostlock`, `renewal` or expired `licence` warning. The three hours start again when any of those ends, and when the container starts. |
+| `skipped` | The client has given up on files. |
+| `filecheck` | The client's file check found a problem. |
+| `licence` | The licence has expired, expires within two weeks, or is in a state other than active. |
+| `renewal` | The last licence renewal failed. |
+
+A drive that is set to back up nothing is not in this array. It is in
+`client.selection_notices`.
 
 Alert when this array holds an entry with `dismissed` false. A dismissed entry is
 still reported here, because a consumer asking what is wrong should be told, and told
@@ -534,8 +692,8 @@ how long it has been running, `pct` is how far it has got. The client exposes no
 
 ### `client_measured_kbit`
 
-The client's throughput measurement, not this container's: `large_kbit` for files over
-a megabyte, `small_kbit` for smaller ones. Small files are much slower, because each one
+`null`, or the client's throughput measurement, not this container's: `large_kbit` for files
+over a megabyte, `small_kbit` for smaller ones. Small files are much slower, because each one
 costs a round trip.
 
 ### `uploads_today`
@@ -550,7 +708,7 @@ Counts for the client's most recent recorded day, or `null` if it has not report
 | `reasons` | object | The breakdown: `vault_busy`, `vault_full`, `unknown`. |
 
 Do not alert on `failures`. A small number each day is Backblaze load balancing
-working as designed. `skipped_files` is the field that means data is not backed up.
+working as designed. `skipped_files.total` is the figure that means data is not backed up.
 
 ### `composition`
 
@@ -570,14 +728,14 @@ the parts account for the whole.
 
 ### `eta_trend`
 
-Whether the estimate moved since yesterday, or `null` when there is no estimate or no
+Whether the estimated finish moved since yesterday, or `null` when there is no estimate or no
 history yet. The container keeps one sample per day, because an estimate compared with
 itself an hour ago only measures the jitter of the moving average it came from.
 
 | Field | Type | Meaning |
 |---|---|---|
 | `direction` | string | `improving`, `worsening`, or `steady` (within two percent or one day, whichever is larger). |
-| `delta_seconds` | int | Signed change since the previous recorded day. Negative is better. |
+| `delta_seconds` | number | Signed change in the estimated finish time since the previous recorded day. Negative is better. |
 
 ### `upload_history`
 
@@ -590,11 +748,36 @@ has recorded anything. Each entry:
 | `success` | int | Uploads completed that day. |
 | `retried` | int | Attempts turned away and retried. See `uploads_today`. |
 
+### `uploaded`
+
+How much data was sent to Backblaze on each of the last seven days, or `null` before a log has
+been read. The container counts it from the client's transmit logs, one line per finished push.
+It is not the change in `backup.done_bytes`, which also moves when Backblaze already held a file
+or the selection changes.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `days` | array | Seven entries, oldest first, ending today. |
+| `today_bytes`, `yesterday_bytes` | int, null | The last two entries of `days`. |
+| `total_bytes` | int, null | The seven days together. |
+| `average_bytes` | int, null | Daily average over the whole days before today. Partial days and days with no reading are left out. |
+| `average_days` | int | How many days the average covers. |
+| `last_at` | int, null | When a push last finished, epoch seconds. |
+| `catching_up` | bool | `true` while older logs are still being read. The figures rise until it is `false`. |
+
+Each entry of `days`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `day` | string | `YYYYMMDD` in the container's time zone. |
+| `bytes` | int, null | Bytes sent. `null` means that the logs have no line for that day. Zero means that the client ran and sent nothing. |
+| `partial` | bool | `true` when the logs begin part way through the day, or are still being read. |
+
 ### `completion`
 
 Present for the seven days after a first backup finishes, then `null` forever. It occurs
 one time only. The container records the moment on disk, so files that you add later cannot
-repeat it.
+repeat it. A backup that had already finished when the container first saw it stays `null`.
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -620,6 +803,7 @@ repeat it.
 
 | Field | Type | Meaning |
 |---|---|---|
+| `id` | int | Identifies this row until the container restarts. A multi-part file keeps its `id` as its parts land. |
 | `name` | string | File name. |
 | `time` | string | Local time of completion. |
 | `chunked` | bool | Whether it was multi-part. |
@@ -659,6 +843,11 @@ what is being backed up.
 `API_CORS_ORIGINS` covers only `/api/v1/`. The web login authorises the key management
 pages, so allowing another origin to call them would hand key creation to any page you have
 open.
+
+A permitted origin can also read a `401`, and the `404` of an API that is switched off, so a
+page can tell a revoked key from a network failure while another key is active. With no active
+key, including when the last one is revoked or expires, the `404` carries no cross-origin header
+and the browser reports a network failure.
 
 ## Key expiry
 

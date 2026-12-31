@@ -47,7 +47,8 @@ bb_ws_state() {
 }
 
 # 1 or 0 as chosen, before interlocks: the store when it names the switch,
-# otherwise the container variable.
+# otherwise the container variable. Letter case and spaces around a variable's
+# value do not matter, as in bbwine.py.
 bb_ws_chosen() {
     _ws_v=""
     if [ -f "$BB_WS_STORE" ]; then
@@ -55,6 +56,7 @@ bb_ws_chosen() {
     fi
     if [ -z "$_ws_v" ]; then
         eval "_ws_v=\"\${$1:-}\""
+        _ws_v="$(printf '%s' "$_ws_v" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
     fi
     case "$_ws_v" in 1|on|true|yes) echo 1 ;; *) echo 0 ;; esac
 }
@@ -108,9 +110,11 @@ BB_WS_WINE_HIGH="${BB_WS_WINE_HIGH:-${WINEPREFIX:-/config/wine/}.bb64-wine-high}
 BB_WS_WINE_NOW="${BB_WS_WINE_NOW:-/tmp/.bb-wine-version}"
 
 # Whether Wine version $1 is older than $2 ("wine-11.0", "wine-11.19", ...).
+# A release candidate is older than its release: "-rc3" sorts as a third number
+# of -1, where a release has none (0), and then by the candidate's own number.
 bb_ws_wine_older() {
-    _ws_a="$(printf '%s' "$1" | sed 's/^wine-//; s/[ (].*//')"
-    _ws_b="$(printf '%s' "$2" | sed 's/^wine-//; s/[ (].*//')"
+    _ws_a="$(printf '%s' "$1" | sed 's/^wine-//; s/[ (].*//; s/-rc/.-1./')"
+    _ws_b="$(printf '%s' "$2" | sed 's/^wine-//; s/[ (].*//; s/-rc/.-1./')"
     [ -n "$_ws_a" ] && [ -n "$_ws_b" ] && [ "$_ws_a" != "$_ws_b" ] || return 1
-    [ "$(printf '%s\n%s\n' "$_ws_a" "$_ws_b" | sort -t. -k1,1n -k2,2n -k3,3n | head -1)" = "$_ws_a" ]
+    [ "$(printf '%s\n%s\n' "$_ws_a" "$_ws_b" | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | head -1)" = "$_ws_a" ]
 }
