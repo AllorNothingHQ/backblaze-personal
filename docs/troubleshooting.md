@@ -8,7 +8,7 @@ docker exec Backblaze64 bb-doctor
 
 `bb-doctor` checks the installation for every fault this project has met and says what to do about each one. Add `--fix` to repair what it can repair safely. The Tools tab of the web interface runs the same check from the browser, and the Status tab lists whatever Backblaze itself says needs attention.
 
-If you're still stuck, [report the problem](../README.md#reporting-a-problem).
+If you're still stuck, [report the problem](https://github.com/AllorNothingHQ/backblaze-personal/issues).
 
 ## Problems and fixes
 
@@ -48,9 +48,9 @@ Your keyboard layout may not match the container's. Select the eye beside the pa
 
 In the Backblaze window, open **Settings** and tick the drive under **Hard Drives**. If it isn't listed, check that the folder is mounted at `/drive_d`, `/drive_e` and so on, then restart the container.
 
-If the drive is a ZFS pool, or holds other file systems, see [Volumes](../README.md#volumes).
+If the drive is a ZFS pool, or holds other file systems, see [Volumes](https://github.com/iamfoz/backblaze-64-personal-wine-container#volumes).
 
-Backblaze also refuses a drive if it can't write to the `.bzvol` folder at the top of it. `bb-doctor` names the drive and gives the repair. If you mounted the drive read-only, see [Read-only drives](../README.md#read-only-drives).
+Backblaze also refuses a drive if it can't write to the `.bzvol` folder at the top of it. `bb-doctor` names the drive and gives the repair. If you mounted the drive read-only, see [Read-only drives](https://github.com/iamfoz/backblaze-64-personal-wine-container#read-only-drives).
 
 ### The backup stays on "Producing file lists" for hours
 
@@ -70,7 +70,7 @@ The matching notification is off by default. To turn it on, open **Settings > Wa
 
 ### Uploads are slow
 
-WineHQ's Wine holds a single upload to about 140 KB/s, whatever your connection can do. An image with [patched Wine](../README.md#patched-wine) removes that limit.
+WineHQ's Wine holds a single upload to about 140 KB/s, whatever your connection can do. An image with [patched Wine](https://github.com/iamfoz/backblaze-64-personal-wine-container#patched-wine) removes that limit.
 
 On any image, keep the client to between 4 and 8 threads. In the Backblaze window, open **Settings > Performance**, clear **Automatic Threading/Throttle** and choose the **Maximum Number of Backup Threads**. Left on automatic, the client can start dozens of uploads at once, which can lock up Wine and stop the backup. Many small files upload far more slowly than a few large ones.
 

@@ -16,7 +16,7 @@ Some settings also have a switch on the web interface's Settings tab. That switc
 | `ENABLE_WATCHDOG` | `false` | `true` lets the container [recover a stuck backup](troubleshooting.md#automatic-recovery) by itself. |
 | `STARTUP_LOGFILE` | `/config/wine/dosdevices/c:/backblaze-wine-startapp.log` | Where the start-up script writes its log. |
 
-The stable images stay on client 10.0.1.1069 because newer clients can't finish a backup under WineHQ's Wine. From 10.0.3.1075 on, the client loses a lock it needs, and only [patched Wine](../README.md#patched-wine) has the fix.
+The stable images stay on client 10.0.1.1069 because newer clients can't finish a backup under WineHQ's Wine. From 10.0.3.1075 on, the client loses a lock it needs, and only [patched Wine](https://github.com/iamfoz/backblaze-64-personal-wine-container#patched-wine) has the fix.
 
 On Unraid, clearing the **Backblaze Version** box puts the template's value back. To leave the client unpinned on `latest-patched` or `beta`, remove the variable.
 
@@ -24,7 +24,7 @@ On Unraid, clearing the **Backblaze Version** box puts the template's value back
 
 | Variable | Default | What it does |
 |---|---|---|
-| `USER_ID` | `1000` (`99` in the Unraid template) | The user the client runs as. It must be able to read your files and write to the top folder of each drive. On a [read-only drive](../README.md#read-only-drives) it only needs to write to `.bzvol`. |
+| `USER_ID` | `1000` (`99` in the Unraid template) | The user the client runs as. It must be able to read your files and write to the top folder of each drive. On a [read-only drive](https://github.com/iamfoz/backblaze-64-personal-wine-container#read-only-drives) it only needs to write to `.bzvol`. |
 | `GROUP_ID` | `1000` (`100` in the Unraid template) | The group the client runs as. |
 | `SUP_GROUP_IDS` | empty | More group numbers for that user, separated by commas. |
 | `UMASK` | `0022` | The permissions mask for new files. |
@@ -55,7 +55,7 @@ These work on `latest-patched` and `beta`. Each takes effect when the container 
 | `WINE_SKIP_ANON_STATFS` | `0` | `1` |
 | `MOUNTPOINTS_AS_DIRS` | empty | empty |
 
-The README explains [what each patch does](../README.md#patched-wine).
+The README explains [what each patch does](https://github.com/iamfoz/backblaze-64-personal-wine-container#patched-wine).
 
 `MOUNTPOINTS_AS_DIRS` takes `all` (or `on`), `off`, or drive letters such as `d,e`. Any other value is left off, and the start-up log says so. On the drives it covers, file systems mounted inside the drive, such as ZFS datasets, appear as ordinary folders and are backed up. Two things to know first:
 
