@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.2.2-aon.4] - 2026-12-31
+
 ### Added
 
 - Merges upstream up to `06f2cad` (2026-12-25, 58 commits). Among the additions: read-only drives, a pause until a chosen
