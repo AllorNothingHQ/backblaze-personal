@@ -3,7 +3,9 @@
 #
 # An idle, newly installed or signed-out container reports OK. A backup with
 # nothing to do is not broken, and a health state that flickers red during
-# normal quiet periods would train people to ignore it. Only corroborated
+# normal quiet periods would train people to ignore it. Before the first sign-in
+# the OK is followed by where to sign in. OK is always the first word, which is
+# what bb-watchdog, bb-doctor and the notifications go by. Only corroborated
 # failures are reported:
 #
 #   HANG   A backup pass is waiting on chunk uploads that will never finish.
@@ -43,6 +45,8 @@
 #          only process age can corroborate it. It is a WEDGE rather than a
 #          HANG because there is nothing to kill, only a lock to remove.
 #
+#   FROZEN Backblaze has safety-frozen the backup. Only a person can clear it.
+#
 # Env: STALL_MIN (20), LOCK_AGE_MIN (245), LOCK_FAILS (5), LOCK_GRACE_MIN (2),
 #      SERVICE_GRACE_MIN (3).
 set -u
@@ -55,10 +59,13 @@ BB-HEALTH [--version]
 
 Displays one of:
 
-  OK           Nothing is wrong.  An idle or newly installed container is OK.
+  OK           Nothing is wrong.  An idle or newly installed container is OK,
+               and so is one where nobody has signed in yet, which it
+               says, with where to sign in.
   HANG         A backup pass is stuck on its chunk uploads.
   DOWN         The Backblaze service, bzserv, is not running.
   WEDGE        A stale four-hour lock is blocking every pass.
+  FROZEN       Backblaze has safety-frozen the backup.  You have to clear it.
 
 Exits with 0 for OK, otherwise 1.  Used by the container health check.
 EOF
@@ -100,6 +107,10 @@ proc_match() {
     done
     return 1
 }
+
+# Whether an account was ever signed in: the reverse of install_unfinished in
+# startapp.sh, and one of the two files is enough here for the same reason.
+signed_in() { [ -e "${BZ}/bzinfo.xml" ] || [ -e "${BZ}/bzreports/bzserv_version.txt" ]; }
 
 newest_log() { ls -t "${TLOG}"/*.log 2>/dev/null | head -1; }
 
@@ -185,7 +196,8 @@ fi
 # startapp launches bzbui.exe, so its age is how long the container has
 # been trying. An unreadable age must not read as DOWN: the verdict turns the
 # health check red and the container's recovery starts the service.
-if proc_match bzbui.exe && ! proc_match bzserv.exe; then
+# A client nobody has signed in to has no service to start, so that is not DOWN.
+if signed_in && proc_match bzbui.exe && ! proc_match bzserv.exe; then
     gui_age="$(oldest_proc_min bzbui.exe "")"
     if [ -n "$gui_age" ] && [ "$gui_age" -ge "$SERVICE_GRACE_MIN" ]; then
         echo "DOWN the Backblaze service (bzserv) is not running, so no backup pass can start"
@@ -224,12 +236,18 @@ fi
 # --- FROZEN: Backblaze has safety-frozen this backup --------------------------
 # The client records the freeze in status.json and nothing in this container
 # can clear it. It needs a person to act, so it shows as unhealthy in the
-# Docker tab. bb-watchdog matches only HANG and WEDGE, so this cannot start a
-# recovery.
+# Docker tab. bb-watchdog logs it once and does not act on it.
 if grep -q '"frozen"[[:space:]]*:[[:space:]]*true' "${BZ}/bzreports/status.json" 2>/dev/null; then
     echo "FROZEN Backblaze has safety-frozen this backup. See the Status tab, and the Backblaze page on resolving a safety freeze"
     exit 1
 fi
 
-echo "OK"
+# --- OK, and whether anybody has signed in ------------------------------------
+# Said whether the installer is open, closed or still being downloaded. The
+# Monitor and Status tabs say which of the three it is.
+if signed_in; then
+    echo "OK"
+else
+    echo "OK nothing is backed up yet: waiting for the Backblaze sign-in on the Desktop tab"
+fi
 exit 0

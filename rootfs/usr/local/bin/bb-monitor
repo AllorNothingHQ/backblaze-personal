@@ -26,8 +26,8 @@ from collections import deque
 sys.path.insert(0, "/usr/local/lib/bb-monitor")
 import bbconfig
 import bbdismiss
-from bbdata import (BUILD_INFO, BUILD_LABEL, INT, eta_date, eta_str, gather,
-                     human, rec_cols, uptime_str, _upload_host, _upload_rtt)
+from bbdata import (BUILD_INFO, BUILD_LABEL, INT, SETUP_LINES, eta_date, eta_str,
+                     gather, human, rec_cols, uptime_str, _upload_host, _upload_rtt)
 
 # ---- what the client says about itself, via bzcli --------------------------
 # bbconfig.read() starts a Wine process when its cache goes stale, which can
@@ -142,6 +142,7 @@ STAT_ITEMS = [
                   ("composition", "What it is made of"),
                   ("encrypted", "Encryption"), ("selection", "Drive selection")]),
     ("Today", [("uploads", "Uploads today"), ("week", "Last seven days"),
+               ("sent", "Uploaded per day"), ("lastup", "Last upload"),
                ("compression", "Compression saved"), ("clientest", "Client estimate")]),
     ("System", [("mem", "Memory"), ("swap", "Swap"), ("uptime", "Uptime"),
                 ("server", "Upload server")]),
@@ -157,7 +158,7 @@ STAT_PRESETS = {
     # "cluster" and "encrypted" are informational in the way "server" already
     # is, so they stay out of Normal for the same reason that does.
     "Normal": ["state", "rate", "threads", "rtt", "session", "scan", "inherit", "backup",
-               "remaining", "first", "selection", "uploads", "mem", "swap", "uptime"],
+               "remaining", "first", "selection", "uploads", "sent", "lastup", "mem", "swap", "uptime"],
     "Everything": None,
 }
 PRESET_NAMES = ["Minimal", "Normal", "Everything"]
@@ -286,7 +287,8 @@ def draw(scr,d,st):
     # title bar cannot be scrolled past, so it must not carry a state that has
     # been accepted.
     dismissed=bbdismiss.keys()
-    warn=[(k,t) for k,t in warn if k not in dismissed]
+    warn=[(k,t) for k,t in warn if k not in bbdismiss.hidden()
+          and bbdismiss.health_key(k,d.get("noupload_since")) not in dismissed]
     hdr="Backblaze 64 • Upload Monitor"
     if warn: hdr += "  •  " + "; ".join(t for _,t in warn)
     clk=time.strftime("%H:%M:%S")
@@ -295,7 +297,7 @@ def draw(scr,d,st):
 
     # ---- Status: whole chunks wrap to width, never split ----
     r=d["rate"]; rcol=GOOD if r>=1 else (WARN if r>0.05 else BAD)
-    stt=d["state"]; scol=GOOD if stt=="Transmitting" else (WARN if stt in("Scanning","Preparing") else NORM)
+    stt=d["state"]; scol=GOOD if stt=="Transmitting" else (WARN if stt.startswith(("Scanning","Producing","Preparing")) else NORM)
     # The pause in words beside the state: who set it and until when. A bare
     # "Paused" is the question this answers, the same as on the web pages.
     pl=d.get("pause_label")
@@ -332,8 +334,13 @@ def draw(scr,d,st):
     _slot={n:items for n,items in rows}
     def add(group,key,chunk):
         if key not in hidden: _slot[group].append(chunk)
+    # Always there before the first sign-in, whatever is switched off: it is the
+    # one thing left to do, and the readings beside it are zeros until then.
+    su=d.get("setup") or {}
+    if su.get("stage") in SETUP_LINES: _slot["NOW"].append(txt([(SETUP_LINES[su["stage"]],WARN)]))
     add("NOW","state",txt([("State: ",NORM),(stt,scol)]+([(pl_txt,NORM)] if pl_txt else [])))
-    add("NOW","rate",txt([("Up: ",NORM),("%.2f MB/s"%r,rcol),(" (~%d Mbit/s) "%(r*8),NORM),
+    mbit=r*1048576*8/1e6
+    add("NOW","rate",txt([("Up: ",NORM),("%.2f MB/s"%r,rcol),((" (~%.1f Mbit/s) " if mbit<9.95 else " (~%.0f Mbit/s) ")%mbit,NORM),
                           (spark(_rate_hist,14),GOOD)]))
     add("NOW","threads",txt([("Threads: ",NORM),("%d"%d["threads"],NORM)]))
     add("NOW","chunks",txt([("Chunks/60s: ",NORM),("%d"%d["chunks"],NORM)]))
@@ -370,8 +377,8 @@ def draw(scr,d,st):
             add("PROGRESS","remaining",txt([("Files Remaining: ",NORM),("{:,}".format(fr),NORM)]
                               +([(" (avg %s)"%human(rs["avg_remaining"]),NORM)] if rs else [])))
         eta_secs=b.get("eta_seconds"); ed=eta_date(eta_secs)
-        # eta_trend compares today's moving-average estimate with yesterday's. A
-        # smaller ETA (direction "improving") reads as "better", a larger one
+        # eta_trend compares today's estimated finish with yesterday's. An
+        # earlier one (direction "improving") reads as "better", a later one
         # ("worsening") as "slower". It is said in words, not colour, since
         # note2 always draws in NORM (see gauge()) and has no severity colour.
         trend=d.get("eta_trend"); trend_txt=""
@@ -423,6 +430,14 @@ def draw(scr,d,st):
         wk=spark([h["success"] for h in hist],7)
         add("TODAY","week",txt([("Week: ",NORM),(wk,GOOD),
                            ("  %s/day"%("{:>9,}".format(hist[-1]["success"])),NORM)]))
+    up=d.get("uploaded")
+    if up:
+        # Data sent, from the transmit logs, which a day with no line cannot give.
+        size=lambda r: "no reading" if r["bytes"] is None else human(r["bytes"])+(" (part)" if r["partial"] else "")
+        parts=[("Uploaded: ",NORM),("%s today, %s yesterday"%(size(up["days"][-1]),size(up["days"][-2])),NORM)]
+        if up["average_bytes"] is not None: parts.append((" (%s a day)"%human(up["average_bytes"]),NORM))
+        add("TODAY","sent",txt(parts))
+        if up["last_at"]: add("TODAY","lastup",txt([("Last upload: %s ago"%eta_str(max(1,time.time()-up["last_at"])),NORM)]))
     ycomp=d.get("composition")
     if ycomp:
         # Unlike Week above, this chunk's width is not something a live refresh can

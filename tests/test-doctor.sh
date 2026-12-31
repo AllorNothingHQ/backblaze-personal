@@ -13,7 +13,9 @@
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$HERE/../rootfs/usr/local/bin/bb-doctor"
-FX="$(mktemp -d)"; trap 'rm -rf "$FX"' EXIT
+# Without this the paths below would start at /, so stop here if it is not made.
+FX="$(mktemp -d)" && [ -d "$FX" ] || { echo "cannot make a temporary folder" >&2; exit 1; }
+trap 'rm -rf "$FX"' EXIT
 PFX="$FX/config/wine/"
 BZ="${PFX}dosdevices/c:/ProgramData/Backblaze/bzdata"
 mkdir -p "$BZ/bzlogs/bztransmit" "$BZ/bzbackup" "${PFX}drive_c" "$FX/proc" "$FX/bin"
@@ -22,7 +24,8 @@ LOCK="$BZ/bzbackup/lock_bzfileid_4_hour_lock.lck"
 
 # Point the script's /proc scans at the fixture. The data paths follow from
 # WINEPREFIX. Stub the two external commands: bb-health answers OK so the
-# doctor's check decides, and curl answers reachable instantly.
+# doctor's check decides, and curl answers reachable instantly. The patched Wine
+# goes in front of PATH, so its folder comes out or the stub below is not the one run.
 sed -e "s#/proc/\[0-9\]\*/cmdline#$FX/proc/[0-9]*/cmdline#g" \
     -e "s#^MEMINFO=.*#MEMINFO=$FX/meminfo#" \
     -e "s#^CG_EVENTS=.*#CG_EVENTS=$FX/memory.events#" \
@@ -31,6 +34,7 @@ sed -e "s#/proc/\[0-9\]\*/cmdline#$FX/proc/[0-9]*/cmdline#g" \
     -e "s#\"/proc/\$p/cmdline\"#\"$FX/proc/\$p/cmdline\"#g" \
     -e "s#^stop_process() { kill \"\$1\" 2>/dev/null; }#stop_process() { rm -rf \"$FX/proc/\$1\"; }#" \
     -e "s#/proc/uptime#$FX/proc/uptime#g" \
+    -e "s#/opt/wine/bin:##" \
     -e "s#^wineserver_fds() {#wineserver_fds() { cat \"$FX/fds\" 2>/dev/null; return 0; }; _real_fds() {#" \
     "$SRC" > "$FX/bb-doctor"
 chmod +x "$FX/bb-doctor"
@@ -87,6 +91,10 @@ spam(){ for i in $(seq 1 "$1"); do echo "10:00:0$i - Failed to grab fourHourLock
 # monitor reads. The library is sourced by absolute path, redirected here.
 sed -i.bak "s#^\. /usr/local/lib/bb-record.sh#. $HERE/../rootfs/usr/local/lib/bb-record.sh#" "$FX/bb-doctor" && rm -f "$FX/bb-doctor.bak"
 export BB_RECOVERY_LOG="$FX/recovery.log"
+# The doctor's drives and its other parts come from the fixture too: in a real
+# container they are the user's drives, and --fix rewrites the stamp on one.
+export BB_DRIVE_ROOT="$FX/mnt" BB_DOCTOR_LIB="$FX/lib"
+mkdir -p "$BB_DRIVE_ROOT" "$BB_DOCTOR_LIB"
 run(){ env WINEPREFIX="$PFX" PATH="$FX/bin:$PATH" "$FX/bb-doctor" "$@" 2>/dev/null; }
 
 # The full wedge signature: a 30-minute lock nothing live created, grab
@@ -158,7 +166,32 @@ has "$(run)" "\[warn\] memory pressure: every task stalled on memory for 1.2% of
 printf 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n' > "$FX/memory.pressure"
 meminfo 9 0 8 1
 has "$(run)" "\[warn\] swap is three quarters used with under 1 GB of RAM available" "memory: nearly full swap with no RAM left warns"
+# What a machine sold as 16 GB reports, and a virtual one, and small swap. The
+# file is in kB, so these are given as the kernel gives them.
+memkb(){ printf 'MemTotal: %d kB\nMemAvailable: 8000000 kB\nSwapTotal: %d kB\nSwapFree: %d kB\n' "$1" "$2" "$2" > "$FX/meminfo"; }
+memkb 16307252 0
+has "$(run)" "\[ ok \] 16 GB host RAM$" "memory: a 16 GB host is called that, and is not a small one"
+memkb 16000000 0
+has "$(run)" "\[info\] no swap" "memory: nor is a 16 GB virtual machine"
+memkb 8000000 1000000
+has "$(run)" "\[ ok \] 8 GB host RAM, with 976 MB swap to absorb the peaks" "memory: swap under 1 GB is not called none"
+memkb 8000000 400000
+has "$(run)" "with 390 MB swap" "memory: however little there is"
+memkb 12000000 0
+has "$(run)" "\[warn\] 11 GB host RAM and no swap" "memory: a 12 GB host without swap is still a warning"
 rm -f "$FX/meminfo"
+
+# ---- the drives and the script's other parts are the ones it is pointed at -------
+# Also what keeps this suite away from the real ones in a container.
+mkdir -p "$BB_DRIVE_ROOT/drive_q"
+for p in asuser drives config passes skipped; do echo "OK 'part $p from the fixture'" > "$BB_DOCTOR_LIB/bb-doctor-$p.sh"; done
+out="$(run)"
+has "$out" "\[FAIL\] $BB_DRIVE_ROOT/drive_q is mounted but not mapped" "paths: a drive is looked for where BB_DRIVE_ROOT says"
+[ "$(grep -c "part .* from the fixture" <<<"$out")" = 5 ] && echo "PASS paths: all five parts come from BB_DOCTOR_LIB" || { echo "FAIL paths: not all five parts come from BB_DOCTOR_LIB"; FAILED=$((FAILED+1)); }
+run --fix >/dev/null
+[ "$(readlink "${PFX}dosdevices/q:")" = "$BB_DRIVE_ROOT/drive_q/" ] && echo "PASS paths: --fix links the drive found there" || { echo "FAIL paths: --fix did not link the drive"; FAILED=$((FAILED+1)); }
+[ -z "$(find "${PFX}dosdevices" -lname '/drive_*')" ] && echo "PASS paths: and nothing outside the fixture" || { echo "FAIL paths: a drive outside the fixture was linked"; FAILED=$((FAILED+1)); }
+rm -rf "$BB_DRIVE_ROOT/drive_q" "${PFX}dosdevices/q:" "$BB_DOCTOR_LIB"/*
 
 # ---- the three on-demand repairs: service, stuck pass, manifest ---------------------
 # The fixture's wine stub "starts" the service by putting a bzserv.exe entry in
@@ -171,6 +204,10 @@ chmod +x "$FX/bin/wine"
 mkdir -p "$PFX/drive_c/Program Files/Backblaze"; : > "$PFX/drive_c/Program Files/Backblaze/bzserv.exe"
 rm -f "$LOCK"; : > "$LOGCUR"
 mkproc "bzbui.exe -noquiet"
+OUT="$(run --fix)"
+has "$OUT" "\[info\] the Backblaze service (bzserv) is not running, as expected before the first sign-in" "service: not running before the first sign-in is not a fault"
+grep -q "started the Backblaze service" <<<"$OUT" && { echo "FAIL service: --fix started it with nobody signed in"; FAILED=$((FAILED+1)); } || echo "PASS service: and --fix leaves it alone"
+rm -rf "$FX/proc/900"; echo '<bzinfo/>' > "$BZ/bzinfo.xml"
 has "$(run)" "\[FAIL\] the Backblaze service (bzserv) is not running" "service: GUI up with no bzserv is reported"
 has "$(run --fix)" "fixed: started the Backblaze service" "service: --fix starts it and sees it running"
 mkproc "bzbui.exe -noquiet" "bzserv.exe"
@@ -202,6 +239,25 @@ agef "$BZ/bzinherit/bz_ibs_progress.xml" 60
 PR="$(env PATH="$FX/bin:$PATH" sh -c 'BZ="$1"; OK(){ echo "[ok] $*"; }; WARN(){ echo "[warn] $*"; }; BAD(){ echo "[FAIL] $*"; }; NOTE(){ echo "  $*"; }; . "$2"' _ "$BZ" "$PDROP" 2>&1)"
 has "$PR" "inherit of the backup state is in progress: tbs_after_files_swap, 60%" "passes: a fresh progress file is still an inherit in progress"
 rm -rf "$BZ/bzinherit"
+# Lost locks: the advice follows what the running Wine was started with, because
+# more than one image has the fix.
+cp "$LOGCUR" "$FX/transmit.keep"
+for i in 1 2 3; do echo "2026-09-27 22:0$i:00 1012 - Lost four hour lock"; done >> "$LOGCUR"
+lost(){ rm -f "$FX/pl-applied"; [ -z "$1" ] || echo "WINE_SERVICE_TOKEN=$1" > "$FX/pl-applied"
+  env PATH="$FX/bin:$PATH" BB_WS_APPLIED="$FX/pl-applied" ${2:+BB_WS_MANIFEST="$2"} BB_WS_REGISTRY="$HERE/../rootfs/usr/local/share/bb64/wine-switches.tsv" \
+    sh -c 'set -u; BZ="$1"; OK(){ echo "[ok] $*"; }; WARN(){ echo "[warn] $*"; }; BAD(){ echo "[FAIL] $*"; }; NOTE(){ echo "  $*"; }; [ -z "${BB_WS_MANIFEST:-}" ] || . "$3"; . "$2"' _ "$BZ" "$PDROP" "$HERE/../rootfs/usr/local/lib/bb-wine-switches.sh" 2>&1; }
+hasnt(){ if grep -q "$2" <<<"$1"; then echo "FAIL $3 (found '$2')"; FAILED=$((FAILED+1)); else echo "PASS $3"; fi; }
+PR="$(lost 1)"
+has "$PR" "lost its four-hour lock 3 times" "passes: lost locks are a problem"
+has "$PR" "this is something else: run bb-report" "passes: with the service token on, the known cause is ruled out"
+hasnt "$PR" "BACKBLAZE_VERSION\|unpatched Wine" "passes: and nobody is told to pin the client or change image"
+PR="$(lost 0)"
+has "$PR" "Turn on the service token" "passes: with it off, the advice is to turn it on"
+hasnt "$PR" "BACKBLAZE_VERSION" "passes: rather than to pin the client"
+has "$(lost "")" "set BACKBLAZE_VERSION=10.0.1.1069" "passes: on WineHQ's Wine the advice is the pin"
+printf 'upstream wine-token-localsystem\nupstream wine-debug-privilege-bypass\n' > "$FX/pl-manifest"
+has "$(lost "" "$FX/pl-manifest")" "this is something else" "passes: a Wine that has the fix from upstream counts as fixed"
+mv "$FX/transmit.keep" "$LOGCUR"
 
 # ---- the beta's source-drive drop-in: identity by the client's format ------------
 # bzvol_id.xml carries bzVolumeGuid="v00" + 25 hex. bzvolumes.xml maps each id to
@@ -275,18 +331,32 @@ if grep -q "deadbeef\|a279b04955a1845499e60219" <<<"$DR"; then echo "FAIL drives
 mkdir -p "$FX/drive_j/.bzvol"; ln -sfn "$FX/drive_j" "${PFX}dosdevices/j:"
 printf '<bzvolume vguid="v00aaaaaaaaaaaaaaaaaaaaaaaaa" associated_hguid="x" />\n<bzvolume vguid="v00bbbbbbbbbbbbbbbbbbbbbbbbb" associated_hguid="x" />\n' > "$FX/drive_j/.bzvol/bzvol_id.xml"
 printf '<bzvolume bzVolumeGuid="%s" mountPointPathHex="4a3a5c" typeOfVolumeTwoCharCode="gm" />\n' "v00ccccccccccccccccccccccccc" >> "$VOLS"
-DF="$(cd "$FX" && sh -c 'FIX=1; PREFIX="$1"; BZ="$2"; OK(){ echo "[ok] $*"; }; WARN(){ echo "[warn] $*"; }; BAD(){ echo "[FAIL] $*"; }; NOTE(){ echo "  $*"; }; . "$3"' _ "$PFX" "$BZ" "$DROP" 2>&1)"
-has "$DF" "\[ok\] E: repaired: vguid set to $KNOWN_E" "fix: a stamp from another install gets the client's id"
+DF="$(cd "$FX" && sh -c 'FIX=1; PREFIX="$1"; BZ="$2"; FIXED(){ echo "[fixed] $*"; }; OK(){ echo "[ok] $*"; }; WARN(){ echo "[warn] $*"; }; BAD(){ echo "[FAIL] $*"; }; NOTE(){ echo "  $*"; }; . "$3"' _ "$PFX" "$BZ" "$DROP" 2>&1)"
+has "$DF" "\[fixed\] E: set vguid in the drive's stamp" "fix: a stamp from another install gets the client's id, and is reported as a repair"
+has "$DF" "it was v00aaaaaaaaaaaaaaaaaaaaaaaaa and is now $KNOWN_E" "fix: with the old id and the new one"
 grep -q "vguid=\"$KNOWN_E\" associated_hguid=\"a279b04955a1845499e60219\"" "$FX/drive_e/.bzvol/bzvol_id.xml" && echo "PASS fix: the file carries the new vguid and the untouched hguid" || { echo "FAIL fix: drive_e stamp not rewritten as expected"; FAILED=$((FAILED+1)); }
 ls "$FX/drive_e/.bzvol/"bzvol_id.xml.bak-* >/dev/null 2>&1 && echo "PASS fix: the previous stamp is kept beside it" || { echo "FAIL fix: no backup of the stamp"; FAILED=$((FAILED+1)); }
-has "$DF" "\[ok\] I: repaired: the stamp now carries this install's computer identity" "fix: a stamp for another identity gets this install's"
+has "$DF" "\[fixed\] I: set associated_hguid in the drive's stamp to this install's" "fix: a stamp for another identity gets this install's, and is reported as a repair"
 grep -q "vguid=\"$KNOWN_I\" associated_hguid=\"a279b04955a1845499e60219\"" "$FX/drive_i/.bzvol/bzvol_id.xml" && echo "PASS fix: the file carries the new hguid and the untouched vguid" || { echo "FAIL fix: drive_i stamp not rewritten as expected"; FAILED=$((FAILED+1)); }
 has "$DF" "\[warn\] F: .bzvol/bzvol_id.xml carries no volume id" "fix: an empty stamp is still only a warning"
 [ ! -s "$FX/drive_f/.bzvol/bzvol_id.xml" ] && ! ls "$FX/drive_f/.bzvol/"bzvol_id.xml.bak-* >/dev/null 2>&1 && echo "PASS fix: and is not written" || { echo "FAIL fix: the empty stamp was touched"; FAILED=$((FAILED+1)); }
 has "$DF" "\[FAIL\] J: could not repair" "fix: a stamp with two volume lines is refused"
 [ "$(grep -c '<bzvolume ' "$FX/drive_j/.bzvol/bzvol_id.xml")" = 2 ] && echo "PASS fix: and left as it was" || { echo "FAIL fix: the malformed stamp was changed"; FAILED=$((FAILED+1)); }
 if grep -q "deadbeef\|a279b04955a1845499e60219" <<<"$DF"; then echo "FAIL fix: neither hguid may be printed"; FAILED=$((FAILED+1)); else echo "PASS fix: neither hguid is printed"; fi
-for L in d e f g h i j k l; do rm -f "${PFX}dosdevices/$L:"; done
+# The sample of the top level stops at 40 entries, and says so.
+mkdir -p "$FX/drive_p"; for i in $(seq 1 45); do : > "$FX/drive_p/f$i"; done
+ln -sfn "$FX/drive_p" "${PFX}dosdevices/p:"
+DP="$(cd "$FX" && sh -c 'PREFIX="$1"; BZ="$2"; OK(){ echo "[ok] $*"; }; WARN(){ echo "[warn] $*"; }; BAD(){ echo "[FAIL] $*"; }; NOTE(){ echo "  $*"; }; . "$3"' _ "$PFX" "$BZ" "$DROP" 2>&1)"
+has "$DP" "P: .* readable, 40 top-level entries sampled" "drives: the count is of the entries that were checked"
+for L in d e f g h i j k l p; do rm -f "${PFX}dosdevices/$L:"; done
+
+# ---- the re-run as the container user keeps the client's extra groups -----------
+# id says root and setpriv prints what it was given, so this needs no root.
+mkdir -p "$FX/rootbin"; printf '#!/bin/sh\necho 0\n' > "$FX/rootbin/id"; printf '#!/bin/sh\necho "$@"\n' > "$FX/rootbin/setpriv"; chmod +x "$FX/rootbin/"*
+drop(){ env -u BB_DOCTOR_DROPPED PATH="$FX/rootbin:$PATH" USER_ID=99 GROUP_ID=100 SUP_GROUP_IDS="$1" sh -c 'set -u; . "$1"' doctor "$HERE/../rootfs/usr/local/lib/bb-doctor-asuser.sh" 2>&1; }
+has "$(drop 5000,5001)" "^--reuid=99 --regid=100 --groups=5000,5001 -- doctor " "asuser: the groups in SUP_GROUP_IDS are kept"
+has "$(drop " 5000,,0,5001,")" "[-]-groups=5000,5001 -- " "asuser: spaces, empty entries and group 0 are left out"
+has "$(drop "")" "^--reuid=99 --regid=100 --clear-groups -- doctor " "asuser: without any there are none"
 
 echo
 # ---- wineserver's open files (issue #13) --------------------------------------
@@ -298,7 +368,29 @@ echo "33000 40960 31000" > "$FX/fds"
 out="$(run)"
 has "$out" "\[warn\] wineserver has 33000 of 40960 files open (80%)" "fds: three quarters of the limit warns"
 has "$out" "31000 of them are on Backup.sql" "fds: and names the leak"
-rm -f "$FX/fds"
+# --fix restarts bzserv and has to see it back with fewer files open. The wine
+# stub does what "wine-does" says: works, stays-down, or fails without stopping.
+cp "$FX/bin/wine" "$FX/wine.keep"; printf '#!/bin/sh\n:\n' > "$FX/bin/sleep"; chmod +x "$FX/bin/sleep"
+cat > "$FX/bin/wine" <<EOF
+#!/bin/sh
+case "\$(cat "$FX/wine-does") \$2" in
+    fails*) exit 1 ;;
+    *stop) rm -rf "$FX/proc/100"; echo "900 40960 2" > "$FX/fds" ;;
+    works*start) mkdir -p "$FX/proc/100"; printf bzserv.exe > "$FX/proc/100/cmdline" ;;
+esac
+EOF
+leak(){ echo "$1" > "$FX/wine-does"; mkproc "bzserv.exe"; echo "33000 40960 31000" > "$FX/fds"; : > "$FX/recovery.log"; run --fix; }
+out="$(leak works)"
+has "$out" "fixed: restarted bzserv to release leaked file handles - wineserver now has 900 open" "fds: --fix restarts bzserv and says what is left"
+grep -q "restarted bzserv" "$FX/recovery.log" && echo "PASS fds: and it is recorded" || { echo "FAIL fds: the repair was not recorded"; FAILED=$((FAILED+1)); }
+out="$(leak fails)"
+hasnt "$out" "fixed: restarted bzserv" "fds: a restart that did nothing is not called a repair"
+has "$out" "\[FAIL\] restarting bzserv did not release the file handles - wineserver now has 33000 open" "fds: but a problem, with the count"
+[ -s "$FX/recovery.log" ] && { echo "FAIL fds: a failed repair was recorded as one"; FAILED=$((FAILED+1)); } || echo "PASS fds: and nothing is recorded"
+out="$(leak stays-down)"
+hasnt "$out" "fixed: restarted bzserv" "fds: nor is one that left bzserv stopped"
+has "$out" "\[FAIL\] bzserv did not come back" "fds: which is a problem of its own"
+mv "$FX/wine.keep" "$FX/bin/wine"; rm -f "$FX/bin/sleep" "$FX/fds"
 
 # ---- directories the scanner could not open --------------------------------
 mkdir -p "$BZ/bzlogs/bzfilelist" "${PFX}dosdevices"
@@ -310,7 +402,20 @@ has "$out" 'D:\\Senary\\Joe "Fingers" Webster - a character Windows does not all
 has "$out" 'Father of All... - trailing dots or spaces' "scan: the trailing dots with theirs"
 mv "$FX/drive_d/Senary/Joe \"Fingers\" Webster" "$FX/drive_d/Senary/Joe Fingers Webster"; mv "$FX/drive_d/Music/Father of All..." "$FX/drive_d/Music/Father of All"
 has "$(run)" "\[ ok \] 3 directories the scanner could not open have since been renamed, removed or made readable" "scan: after the renames the doctor reports them fixed"
-rm -f "$BZ/bzlogs/bzfilelist/bzfilelist07.log"
+# A folder the container user could not read. Root reads everything, so as root
+# the doctor runs as nobody here, which is also how the drop leaves it: su-exec
+# is refused then, as the stub does.
+printf '#!/bin/sh\nexit 1\n' > "$FX/bin/su-exec"; chmod +x "$FX/bin/su-exec"
+printf 'x 1820 - FindFirstFile_C failed, dirPat=D:\\assets\\Horizontal\\*, GetLastError=5\n' > "$BZ/bzlogs/bzfilelist/bzfilelist07.log"
+mkdir -p "$FX/drive_d/assets/Horizontal"; chmod 755 "$FX"
+as_user(){ if [ "$(id -u)" = 0 ]; then setpriv --reuid=65534 --regid=65534 --clear-groups -- "$@"; else "$@"; fi; }
+sed "s#^\. .*/bb-record.sh.*#bb_record() { :; }#" "$FX/bb-doctor" > "$FX/bb-doctor-scan"; chmod 755 "$FX/bb-doctor-scan"
+scan(){ (cd "$FX" && as_user env WINEPREFIX="$PFX" PATH="$FX/bin:$PATH" "$FX/bb-doctor-scan" 2>/dev/null); }
+chmod 000 "$FX/drive_d/assets/Horizontal"
+has "$(scan)" "\[warn\] 1 directory the scanner cannot open" "scan: a folder the container user cannot read is a warning"
+chmod 755 "$FX/drive_d/assets/Horizontal"
+has "$(scan)" "\[ ok \] 1 directory the scanner could not open have since been" "scan: and once it can, it is not"
+rm -f "$FX/bin/su-exec" "$BZ/bzlogs/bzfilelist/bzfilelist07.log"
 : > "$BZ/bzlogs/bzfilelist/bzfilelist08.log"
 has "$(run)" "the scanner opened every directory it tried" "scan: a clean log is an ok line"
 
@@ -323,6 +428,67 @@ CF="$(env PATH="$FX/bin:$PATH" sh -c 'eval "$(sed -n "/_cfg_find_config_in()/,/^
 [ "$CF" = "$FX/pool/appdata/Backblaze64" ] && echo "PASS config: the config directory is found under the pool by inode" || { echo "FAIL config: got '$CF'"; FAILED=$((FAILED+1)); }
 CF="$(env PATH="$FX/bin:$PATH" sh -c 'eval "$(sed -n "/_cfg_find_config_in()/,/^    _cfg_config_dir=/p" "$1" | sed "\$d")"; _cfg_find_config_in "$2" "$(stat -c %d:%i "$3")"' _ "$CDROP" "$FX/pool/other" "$FX/pool/appdata/Backblaze64")"
 [ -z "$CF" ] && echo "PASS config: and not under a drive that does not hold it" || { echo "FAIL config: found '$CF' under the wrong root"; FAILED=$((FAILED+1)); }
+
+# ---- the config drop-in: what the client says about its licence and freeze ------
+# wine answers each query from a file named for the last part of its path.
+CPFX="$FX/cfg/wine/"; CBZ="${CPFX}dosdevices/c:/ProgramData/Backblaze/bzdata"; CBB="${CPFX}drive_c/Program Files/Backblaze"
+mkdir -p "$CBZ/bzreports" "$CBB" "$FX/cfgbin" "$FX/ans"
+cat > "$FX/cfgbin/wine" <<EOF
+#!/bin/sh
+echo "\$4" >> "$FX/cfg/asked"
+[ -f "$FX/ans/hang" ] && { setsid sleep 6 & sleep 6; }
+cat "$FX/ans/\${4##*/}" 2>/dev/null
+EOF
+chmod +x "$FX/cfgbin/wine"
+cfg(){ rm -f "$FX/cfg/asked"; env CONFIG_DIR="$FX/cfg" PATH="$FX/cfgbin:$FX/bin:$PATH" sh -c 'PREFIX="$1"; BZ="$2"; BBDIR="$3"; OK(){ echo "[ok] $*"; }; WARN(){ echo "[warn] $*"; }; BAD(){ echo "[FAIL] $*"; }; NOTE(){ echo "  $*"; }; . "$4"' _ "$CPFX" "$CBZ" "$CBB" "$CDROP" 2>&1; }
+hasnt(){ if grep -q "$2" <<<"$1"; then echo "FAIL $3 (found '$2')"; FAILED=$((FAILED+1)); else echo "PASS $3"; fi; }
+OUT="$(cfg)"
+has "$OUT" "the client is not installed yet" "settings: no client yet is said as such"
+: > "$CBB/bzserv.exe"
+has "$(cfg)" "bzcli is not in this image" "settings: a client without bzcli still says that"
+: > "$CBB/bzcli.exe"
+
+# As answered by a client installed and never signed in to (2026-12-23).
+echo null > "$FX/ans/license"; echo null > "$FX/ans/installation"; echo '{}' > "$FX/ans/settings"
+printf '{\n  "installed": false\n}\n' > "$FX/ans/status"
+OUT="$(cfg)"
+[ "$(grep -c "not signed in yet" <<<"$OUT")" = 1 ] && echo "PASS settings: not signed in is said once" || { echo "FAIL settings: not signed in is not said once"; FAILED=$((FAILED+1)); }
+hasnt "$OUT" "\[FAIL\]" "settings: and nothing is reported as failed"
+hasnt "$OUT" "licence\|frozen\|encryption" "settings: nor any licence, freeze or encryption verdict given"
+# A client that has been signed in and lost its account file. A restart does not
+# bring the installer back for it, so it is not told that.
+mkdir -p "$CBZ/bzreports"; echo 10.0.1.1069 > "$CBZ/bzreports/bzserv_version.txt"
+OUT="$(cfg)"
+has "$OUT" "\[FAIL\] the client reports no backup account" "settings: an account lost after sign-in is a problem"
+hasnt "$OUT" "not signed in yet\|licence\|frozen" "settings: and is not called a new client, or frozen"
+rm -f "$CBZ/bzreports/bzserv_version.txt"
+
+echo '<bzinfo/>' > "$CBZ/bzinfo.xml"
+printf '{\n  "status": "billing_active",\n  "renewal_failure": "none"\n}\n' > "$FX/ans/license"
+printf '{\n  "has_pek": false\n}\n' > "$FX/ans/installation"
+printf '{\n  "installed": true,\n  "safety_freeze": "not_frozen"\n}\n' > "$FX/ans/status"
+OUT="$(cfg)"
+has "$OUT" "\[ok\] the licence is active" "settings: a signed-in client gets its licence line"
+has "$OUT" "\[ok\] backup is not safety-frozen" "settings: and its freeze line"
+has "$OUT" "no private encryption key is set" "settings: and its encryption line"
+hasnt "$OUT" "not signed in" "settings: and is not called signed out"
+printf '{\n  "installed": true,\n  "safety_freeze": "frozen"\n}\n' > "$FX/ans/status"
+has "$(cfg)" "\[FAIL\] Backblaze has safety-frozen this backup" "settings: a freeze the client reports is a problem"
+printf '{\n  "installed": true\n}\n' > "$FX/ans/status"
+OUT="$(cfg)"
+has "$OUT" "\[warn\] the client did not say whether Backblaze has safety-frozen" "settings: no freeze value is a warning"
+hasnt "$OUT" "\[FAIL\]" "settings: and not a freeze"
+
+# A hung Wine: one time-out, one warning, no more calls. What a hung call leaves
+# running holds its output open, and the doctor must not wait for that either.
+if REAL_TIMEOUT="$(command -v timeout)"; then
+    printf '#!/bin/sh\nshift 3\nexec "%s" -k 1 1 "$@"\n' "$REAL_TIMEOUT" > "$FX/cfgbin/timeout"; chmod +x "$FX/cfgbin/timeout"
+    touch "$FX/ans/hang"; T0=$(date +%s); OUT="$(cfg)"; T1=$(date +%s); rm -f "$FX/ans/hang" "$FX/cfgbin/timeout"
+    [ "$(wc -l < "$FX/cfg/asked" | tr -d ' ')" = 1 ] && echo "PASS settings: a hung Wine is asked once" || { echo "FAIL settings: a hung Wine was asked $(wc -l < "$FX/cfg/asked") times"; FAILED=$((FAILED+1)); }
+    [ $((T1 - T0)) -lt 5 ] && echo "PASS settings: and does not hold the doctor up" || { echo "FAIL settings: a hung Wine held the doctor up for $((T1 - T0))s"; FAILED=$((FAILED+1)); }
+    [ "$(grep -c "\[warn\]" <<<"$OUT")" = 1 ] && has "$OUT" "did not answer within 45 seconds" "settings: with one warning" || { echo "FAIL settings: a hung Wine did not give one warning"; FAILED=$((FAILED+1)); }
+fi
+rm -rf "$FX/cfg" "$FX/cfgbin" "$FX/ans"
 
 # ---- the drives drop-in: folders that are separate filesystems -----------------
 # A ZFS pool mapped at its root: every share is a separate dataset, and the
@@ -352,8 +518,17 @@ mpis "all is every drive" "$(mpval all)" "1"
 mpis "true is every drive" "$(mpval TRUE)" "1"
 mpis "letters are normalised" "$(mpval "E:, d:,e")" "de"
 mpis "A: to C: are never candidates" "$(mpval "a,c,z")" "z"
+for v in on On enabled yes 1 '"all"'; do mpis "'$v' is every drive" "$(mpval "$v")" "1"; done
+for v in off OFF disabled no none 0; do mpis "'$v' is off" "$(mpval "$v")" ""; done
+for v in de "d e" "d;e" " D:, E: " '"d,e"' "'D,E'"; do mpis "'$v' is D: and E:" "$(mpval "$v")" "de"; done
+# A word used to be read as the drive letters in it.
+for v in enable every never ed d/e '*' 2; do mpis "'$v' is not understood, so it is off" "$(mpval "$v")" ""; done
+mpignored(){ env MOUNTPOINTS_AS_DIRS="$1" BB_MOUNTPOINTS_STORE="$MPSTORE" sh -c '. "$1"; bb_mountpoints_ignored && echo yes || echo no' _ "$MPLIB"; }
+mpis "a word it does not know can be reported" "$(mpignored every)" yes
+mpis "and nothing it knows is" "$(for v in "" all on off none d "d,e"; do mpignored "$v"; done | sort -u)" no
 echo '{"drives": "n"}' > "$MPSTORE"
 mpis "the stored choice wins over the variable" "$(mpval all)" "n"
+mpis "and with one stored, an unknown word in the variable does not matter" "$(mpignored every)" no
 echo '{"drives": ""}' > "$MPSTORE"
 mpis "a stored empty choice is no drives, whatever the variable says" "$(mpval all)" ""
 rm -f "$MPSTORE"
@@ -415,6 +590,7 @@ wsrun(){ run_env=(BB_WS_LIB="$WSLIB" BB_WS_WINE_NOW="$FX/wine-now" BB_WS_WINE_HI
 echo "WINE_SERVICE_TOKEN=0" > "$FX/ws-applied"
 OUT="$(wsrun)"
 has "$OUT" "this prefix was last updated by wine-11.19, newer than the wine-11.0 running now" "wine: an older Wine than the prefix has seen is a warning"
+has "$OUT" "go back to the image with wine-11.19\\. Do not restore an older copy of /config" "wine: and it does not send anyone to an older copy of /config"
 has "$OUT" "service token is off and client 10.0.3.1075 needs it" "token: off with a client that needs it is a problem"
 has "$OUT" "BACKBLAZE_VERSION=10.0.1.1069" "token: and names the pin that works without it"
 echo wine-11.19 > "$FX/wine-now"; echo "WINE_SERVICE_TOKEN=1" > "$FX/ws-applied"
@@ -428,6 +604,32 @@ rm -f "$FX/ws-applied"
 OUT="$(wsrun)"
 grep -q "service token" <<<"$OUT" && { echo "FAIL token: mentioned with no switches applied (WineHQ's Wine)"; FAILED=$((FAILED+1)); } || echo "PASS token: not mentioned on WineHQ's Wine"
 rm -f "$BZ/bzreports/bzserv_version.txt" "$FX/wine-now" "$FX/wine-high"
+
+# ---- a drive-stamp repair is counted and recorded like any other -----------------
+mkdrive e "v00aaaaaaaaaaaaaaaaaaaaaaaaa"; : > "$FX/recovery.log"
+sed "s#^\[ -r .*/bb-doctor-drives.sh.*#. $DROP#" "$FX/bb-doctor" > "$FX/bb-doctor-drives"; chmod +x "$FX/bb-doctor-drives"
+mkdir -p "$PFX/drive_c/windows"; rm -rf "$PFX/drive_c/windows/system32" "$PFX/drive_c/windows/syswow64"
+out="$(env WINEPREFIX="$PFX" PATH="$FX/bin:$PATH" "$FX/bb-doctor-drives" --fix 2>/dev/null)"
+has "$out" "problem(s), 1 fixed$" "fix: a drive-stamp repair is counted in the summary"
+grep -q "	doctor	E: set vguid" "$FX/recovery.log" && echo "PASS fix: and is in the recovery log" || { echo "FAIL fix: the drive-stamp repair was not recorded"; FAILED=$((FAILED+1)); }
+rm -f "${PFX}dosdevices/e:"
+
+# ---- the control panel's images ---------------------------------------------------
+# startapp.sh copies each image to the name the client's programs ask for, and the
+# doctor has to look for the same ones. It used to work the names out from the
+# files on disk, and told a sound install that two were missing.
+BBD="$PFX/drive_c/Program Files/Backblaze"
+printf 'MZ\0windows-cloud-4x.gif\0windows-computer-4x_dm.gif\0bzbui_skin_bg-4x.gif\0' > "$BBD/bzbui.exe"
+for f in windows_cloud_4x windows_computer_4x_dm bzbui_skin_bg_4x unused_art_4x; do echo "$f" > "$BBD/$f.gif"; done
+images(){ (cd "$BBD" && ls | grep -e '-4x' | tr '\n' ' '); }
+WANTED="bzbui_skin_bg-4x.gif windows-cloud-4x.gif windows-computer-4x_dm.gif "
+has "$(run)" "3 skin alias(es) missing" "images: the ones the client asks for and lacks are counted"
+( WINEPREFIX="$PFX"; eval "$(awk '/^create_skin_aliases\(\)/{on=1} on{print} on && /^}/{exit}' "$HERE/../rootfs/startapp.sh")"; create_skin_aliases )
+[ "$(images)" = "$WANTED" ] && echo "PASS images: the start-up script makes those three" || { echo "FAIL images: the start-up script made: $(images)"; FAILED=$((FAILED+1)); }
+has "$(run)" "\[ ok \] control panel skin aliases present" "images: and then the doctor finds none missing"
+rm -f "$BBD"/*-4x*.gif
+has "$(run --fix)" "fixed: recreated 3 skin alias(es)" "images: --fix makes them"
+[ "$(images)" = "$WANTED" ] && echo "PASS images: the same three, and no others" || { echo "FAIL images: --fix made: $(images)"; FAILED=$((FAILED+1)); }
 
 echo "$FAILED failures"
 exit $(( FAILED > 0 ? 1 : 0 ))

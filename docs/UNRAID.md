@@ -15,8 +15,10 @@ option. Everything in the upstream README about Backblaze under Wine, the monito
    ```
 
 2. Set **Backup Source (Drive D)** to the first folder you want protected, for example `/mnt/user/Photos`. Add more with E, F, G
-   in *Show more settings*, or *Add another Path* with container path `/drive_h/` up to `/drive_z/`. The mapping must be
-   **read-write**: Backblaze writes a `.bzvol` folder into the root of each drive.
+   in *Show more settings*, or *Add another Path* with container path `/drive_h/` up to `/drive_y/` (Wine uses `Z:`
+   itself). Backblaze has to be able to write to the `.bzvol` folder it keeps in the root of each drive. To protect your files,
+   you can set the path to **Read Only** and add a second **Read/Write** path, with container path `/drive_d/.bzvol` and the
+   share's own `.bzvol` folder as the host path.
 3. Leave **User ID 99** and **Group ID 100** (nobody:users) unless your data is owned by someone else.
 4. *Apply*, open the **WebUI**, sign in to Backblaze in the desktop tab, and let the first backup run.
 

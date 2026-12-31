@@ -10,7 +10,9 @@
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$HERE/../rootfs/usr/local/bin/bb-health"
-FX="$(mktemp -d)"; trap 'rm -rf "$FX"' EXIT
+# Without this the paths below would start at /, so stop here if it is not made.
+FX="$(mktemp -d)" && [ -d "$FX" ] || { echo "cannot make a temporary folder" >&2; exit 1; }
+trap 'rm -rf "$FX"' EXIT
 BZ="$FX/config/wine/dosdevices/c:/ProgramData/Backblaze/bzdata"
 mkdir -p "$BZ/bzlogs/bztransmit" "$BZ/bzbackup" "$FX/proc"
 LOGF="$BZ/bzlogs/bztransmit/bztransmit01.log"
@@ -178,7 +180,16 @@ ok "OK" "$(run)" "a stale sub_threads wait above the last line is not a hang"
 # 22. DOWN: the GUI has been up past the grace window and bzserv is gone
 #     (bzserv exit 1067 on 2026-09-20, unnoticed for six hours)
 mkproc "bzbui.exe -noquiet"; procage 100 600; echo "line" > "$LOGF"
+echo '<bzinfo/>' > "$BZ/bzinfo.xml"
 ok "DOWN" "$(run)" "GUI up 10m with no bzserv = DOWN"
+
+# 22b. with neither the account nor the version file nobody has signed in yet,
+#      and there is no service to be down. One of the two is enough for DOWN.
+rm "$BZ/bzinfo.xml"
+ok "OK" "$(run)" "GUI up 10m with no bzserv before the first sign-in is healthy"
+mkdir -p "$BZ/bzreports"; echo 10.0.1.1069 > "$BZ/bzreports/bzserv_version.txt"
+ok "DOWN" "$(run)" "a version file but no account = DOWN"
+rm "$BZ/bzreports/bzserv_version.txt"; echo '<bzinfo/>' > "$BZ/bzinfo.xml"
 
 # 23. a GUI younger than the grace window is still starting the service
 procage 100 60
@@ -203,6 +214,30 @@ procage 100 600; procage 102 1500; echo "line" > "$LOGF"
 ok "HANG" "$(run)" "a stuck push child with the service down reads as HANG, not DOWN"
 mkproc "bzbui.exe -noquiet"; procage 100 600
 ok "DOWN" "$(run)" "with no pass to stop the outage reads as DOWN"
+
+# 27b. before the first sign-in the OK says what it waits for, with OK still the
+#      first word, and nothing else changes. Either file ends it.
+rm -f "$BZ/bzinfo.xml" "$BZ/bzreports/bzserv_version.txt"; mkproc; : > "$LOGF"
+got="$("$FX/bb-health")"; code=$?
+ok "0 1" "$code $(printf '%s\n' "$got" | grep -c '')" "not signed in: exits 0 with one line"
+case "$got" in "OK "*sign-in*Desktop*) got=yes ;; esac
+ok "yes" "$got" "not signed in: OK, then where to sign in"
+echo '<bzinfo/>' > "$BZ/bzinfo.xml"
+ok "OK" "$("$FX/bb-health")" "an account: OK and nothing else"
+rm "$BZ/bzinfo.xml"; echo 10.0.1.1069 > "$BZ/bzreports/bzserv_version.txt"
+ok "OK" "$("$FX/bb-health")" "a version file and no account: OK and nothing else"
+rm "$BZ/bzreports/bzserv_version.txt"
+mkproc "bztransmit.exe -threadpush foo.xml"; old "$LOGF"
+ok "HANG" "$(run)" "not signed in does not hide a fault"
+
+# 28. every state the check can print is in its own help and in the troubleshooting guide
+# (this fork's README is short and links to that guide)
+for s in $(grep -oE '^ *echo "[A-Z]+' "$SRC" | tr -dc 'A-Z\n' | sort -u); do
+    ok 1 "$(sh "$SRC" --help | grep -c "^  $s ")" "$s is in the help text"
+    for d in docs/troubleshooting.md; do
+        ok 1 "$(grep -c "^| \`$s\` |" "$HERE/../$d")" "$s is in the table in $d"
+    done
+done
 
 echo
 echo "$FAILED failures"
