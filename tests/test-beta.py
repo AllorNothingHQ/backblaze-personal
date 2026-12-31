@@ -1458,7 +1458,7 @@ settle().then(function(){
 """
 if shutil.which("node"):
     _run = subprocess.run(["node", "-e", _EDITS_JS], capture_output=True, text=True, timeout=60,
-                          input="\n".join(re.findall(r"<script>(.*?)</script>", bbweb.SETTINGS_HTML, re.S)))
+                          input="\n".join(re.findall(r"<script[^>]*>(.*?)</script[^>]*>", bbweb.SETTINGS_HTML, re.S | re.I)))
     _got = json.loads(_run.stdout) if _run.returncode == 0 and _run.stdout else {}
     if not _got:
         print(_run.stderr[-2000:])
@@ -1527,7 +1527,7 @@ settle().then(function(){
 """
 if shutil.which("node"):
     _run = subprocess.run(["node", "-e", _KINDS_JS], capture_output=True, text=True, timeout=60,
-                          input="\n".join(re.findall(r"<script>(.*?)</script>", bbweb.SETTINGS_HTML, re.S)))
+                          input="\n".join(re.findall(r"<script[^>]*>(.*?)</script[^>]*>", bbweb.SETTINGS_HTML, re.S | re.I)))
     _got = json.loads(_run.stdout) if _run.returncode == 0 and _run.stdout else {}
     if not _got:
         print(_run.stderr[-2000:])
@@ -4003,7 +4003,7 @@ settle().then(poll).then(function(){
 });
 """
     _run = subprocess.run(["node", "-e", _ONCE_JS], capture_output=True, text=True, timeout=60,
-                          input="\n".join(re.findall(r"<script>(.*?)</script>", bbweb.SETTINGS_HTML, re.S)))
+                          input="\n".join(re.findall(r"<script[^>]*>(.*?)</script[^>]*>", bbweb.SETTINGS_HTML, re.S | re.I)))
     _got = json.loads(_run.stdout) if _run.returncode == 0 and _run.stdout else {"error": _run.stderr[-1500:]}
     ok(_got.get("before") == ["Skip the next window", "Pause until 07:00 tomorrow", True, True], "the buttons follow the state: %r" % _got)
     ok(_got.get("after") == [1, True, False] and _got.get("refused") == [1, True, False] and _got.get("time") == "05:30",
@@ -4826,7 +4826,7 @@ try:
                               "Stops working: %s, which is not in the file" % _is_key(_k_gone),
                               "Works again, though it is revoked or expired here: %s, permissions read" % _is_key(_k_back)]
        and _pv_row(_got, "api_keys")["kept"] == [_is_key(_k_keep)],
-       "the keys that stop, come back and stay are named: %r" % _lines["api_keys"])
+       "the keys that stop, come back and stay are named")
     ok(_lines["notifications"] == [
         'Endpoint "phone" (ntfy): address changes, token changes, sign-in changes from bearer to basic, user name changes',
         'Endpoint "pager" (custom): message template changes', 'Endpoint added: "team" (slack)',
