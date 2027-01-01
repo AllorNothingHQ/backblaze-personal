@@ -14,7 +14,7 @@ temporary tree, and the update checks take their fetchers as arguments.
 
 Run:  python3 tests/test-container.py
 """
-import io, json, os, shlex, stat, subprocess, sys, tempfile
+import io, json, os, re, shlex, stat, subprocess, sys, tempfile
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -109,6 +109,7 @@ e, w = C.interlocks({"WEB_AUTHENTICATION": "1", "WEB_AUTHENTICATION_USERNAME": "
 ok(not e, "the insecure allowance satisfies the web login's transport rule")
 e, w = C.interlocks({"WEB_TERMINAL": "1"})
 ok(any("no web login" in x for x in w), "a terminal with no web login is called out")
+ok(any("BB_IGNORE_UI_SETTINGS" in x for x in w), "and the page says where the login can be set while there is none")
 e, w = C.interlocks({"APP_NICENESS": "-5"})
 ok(any("SYS_NICE" in x for x in w), "a negative niceness names the capability it needs")
 
@@ -212,12 +213,66 @@ ok(by["TZ"]["source"] == "container" and by["TZ"]["pending"] is False, "follow-t
 ok(raises(C.save, {"NOPE": "1"}, store_path=store), "an unknown setting name is refused")
 ok(raises(C.save, {"USER_ID": "0"}, store_path=store), "an invalid value is refused and nothing is written")
 ok(raises(C.save, {}, store_path=store), "an empty save is refused")
-ok(raises(C.save, {"WEB_AUTHENTICATION": "1"}, store_path=store),
-   "turning the web login on without credentials is refused, so this page cannot lock itself out")
 ok(raises(C.save, {"DISPLAY_WIDTH": "902"}, store_path=store), "a width not divisible by 4 is refused")
 
-C.save({"WEB_AUTHENTICATION": "1", "WEB_AUTHENTICATION_USERNAME": "joe", "WEB_AUTHENTICATION_PASSWORD": "hunter22",
-        "SECURE_CONNECTION": "1"}, store_path=store)
+# With no web login, whoever reaches the port can post here. They must not be able to open
+# a shell or the file manager, or set a login or VNC password that shuts the owner out.
+LOGIN = {"WEB_AUTHENTICATION": "1", "WEB_AUTHENTICATION_USERNAME": "joe", "WEB_AUTHENTICATION_PASSWORD": "hunter22",
+         "SECURE_CONNECTION": "1"}
+
+
+def refused(changes, settings=None):
+    """Whether the save is refused for want of a web login (not for another reason), and wrote nothing."""
+    write_store(settings or {})
+    before = open(store, encoding="utf-8").read()
+    try:
+        C.save(changes, store_path=store)
+    except ValueError as exc:
+        return "while no web login is running" in str(exc) and open(store, encoding="utf-8").read() == before
+    return False
+
+
+def saves(changes, settings=None):
+    write_store(settings or {})
+    try:
+        C.save(changes, store_path=store)
+        return True
+    except ValueError as exc:
+        print("   save raised:", exc)
+        return False
+
+
+run_emit({"WEB_AUTHENTICATION": "0"}, {})
+for label, changes in (("the terminal", {"WEB_TERMINAL": "1"}), ("the file manager", {"WEB_FILE_MANAGER": "1"}),
+                       ("a VNC password", {"VNC_PASSWORD": "mine"}), ("a web login", LOGIN),
+                       ("a login password alone", {"WEB_AUTHENTICATION_PASSWORD": "mine"}),
+                       ("a login username alone", {"WEB_AUTHENTICATION_USERNAME": "me"}),
+                       ("a login together with the terminal", dict(LOGIN, WEB_TERMINAL="1"))):
+    ok(refused(changes), "with no web login running, %s is refused and nothing is written" % label)
+ok(refused({"WEB_AUTHENTICATION": "0"}), "nor can the login be stored as off, which would beat the template turning it on")
+ok(refused({"VNC_PASSWORD": None}, {"VNC_PASSWORD": "owner"}), "nor can the owner's VNC password be removed")
+ok(refused({"WEB_TERMINAL": "1"}, LOGIN), "a login that is saved but not running yet does not count")
+ok(saves({"TZ": "America/Denver", "DARK_MODE": "1", "VNC_PASSWORD": ""}), "every other setting still saves without a login")
+ok(saves({"WEB_TERMINAL": "0"}, {"WEB_TERMINAL": "1"}), "and the terminal can still be turned off")
+run_emit({"WEB_TERMINAL": "1"}, {"WEB_TERMINAL": "0"})
+ok(refused({"WEB_TERMINAL": None}, {"WEB_TERMINAL": "0"}), "following the container is refused when that would turn the terminal on")
+run_emit({}, LOGIN)
+ok(saves({"WEB_TERMINAL": "1", "VNC_PASSWORD": "mine", "WEB_AUTHENTICATION_PASSWORD": "new"}, LOGIN),
+   "with the web login running, all of them save")
+run_emit({"BB_IGNORE_UI_SETTINGS": "1"}, LOGIN)
+ok(saves({"WEB_AUTHENTICATION_PASSWORD": "fixed"}, LOGIN),
+   "a start with BB_IGNORE_UI_SETTINGS=1 lets the owner fix a login they are locked out of")
+run_emit({"BB_IGNORE_UI_SETTINGS": "1"}, {})
+
+write_store({})
+try:
+    C.save({"WEB_AUTHENTICATION": "1"}, store_path=store)
+    why = ""
+except ValueError as exc:
+    why = str(exc)
+ok("username and a password" in why,
+   "turning the web login on without credentials is refused, so this page cannot lock itself out")
+C.save(LOGIN, store_path=store)
 S = C.state(store_path=store)
 dump = json.dumps(S)
 ok("hunter22" not in dump, "the state sent to the page never contains the password")
@@ -263,6 +318,15 @@ img = U.check_image({"variant": "ubuntu26", "version": "v10.2.2-aon.1-ubuntu26",
 ok(img["update"] is True and img["latest"] == "v10.2.2-aon.2", "an old -ubuntu26 tag is offered the plain version tag the 26.04 build now uses")
 img = U.check_image({"variant": "ubuntu24", "version": "v10.2.2-aon.2-ubuntu24", "built": "x"}, fetch=lambda u: tags)
 ok(img["update"] is True and img["latest"] == "v10.2.3-aon.1-ubuntu24", "the 24.04 build only sees -ubuntu24 tags")
+# The variant as Dockerfile.beta really stamps it, so the two cannot drift apart again.
+stamped = re.search(r'"\$\{BUILD_NUMBER\}" "([^"]+)"', open(os.path.join(ROOT, "Dockerfile.beta"), encoding="utf-8").read())
+beta = {"variant": stamped.group(1) if stamped else "", "version": "beta", "built": "2026-10-01T00:00:00Z"}
+asked = []
+img = U.check_image(beta, fetch=lambda u: asked.append(u) or {"last_updated": "2026-10-05T12:00:00.000000Z"})
+ok(img["update"] is True and img["channel"] == "beta" and asked and asked[0].endswith("/tags/beta"),
+   "the variant Dockerfile.beta stamps is compared with the published :beta tag")
+img = U.check_image(dict(beta, version="v10.2.2-aon.1"), fetch=lambda u: tags)
+ok(img["update"] is True, "and a beta build that carries a version tag is compared without an error")
 
 w = U.check_wine(running=("11.0", False), fetch_stable=lambda: "11.0.1")
 ok(w["update"] is True and w["flavour"] == "winehq", "WineHQ's stable moving on is an update for the stable image")

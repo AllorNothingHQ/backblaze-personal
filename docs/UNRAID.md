@@ -80,6 +80,12 @@ variables are in the new template under the same names.
 ## Security notes
 
 The monitor can pause the backup, run repairs and, now, change this container's settings. With no web login, anything on your
-network that can reach port 5800 can use it. Turn on **Encrypted connection** and **Web login** (Container tab → Security), or keep
-the port off the network. The tab will not let you save a web login without a username, a password and a transport that
-protects it.
+network that can reach port 5800 can use it. Turn on **Encrypted connection** and **Web login**, with a username and a
+password, in the Unraid template, or keep the port off the network.
+
+While no web login is running, the Container tab refuses to change the web login or the VNC password, or to turn on the
+terminal or the file manager: anyone on your network could otherwise open a shell or lock you out. Set those fields in the
+template. If one of them already has a value saved on the tab, that value wins over the template. To change it, start the
+container once with `BB_IGNORE_UI_SETTINGS` = `1`, which lifts the refusal for that start, and set the variable back to `0`
+afterwards. Once the login is running, the tab changes all of them, and it will not save a web login without a username, a
+password and a transport that protects it.
