@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.2.2-aon.5] - 2027-01-01
+
 ### Fixed
 
 - The `:beta` image now gets update notices. Its build stamp says `beta-ubuntu26`, which the check did not know, so it
