@@ -95,8 +95,8 @@ def _epoch(iso):
 # The 26.04 build is :latest and the plain version tag; the 24.04 build is :ubuntu24 and
 # :<version>-ubuntu24 (releases up to 10.2.2-aon.2 tagged the 26.04 build -ubuntu26).
 CHANNEL = {"ubuntu24": "ubuntu24", "ubuntu24-patched": "latest-patched", "ubuntu26": "latest",
-           "beta": "beta"}
-SUFFIX = {"ubuntu24": "-ubuntu24", "ubuntu24-patched": "-patched", "ubuntu26": "", "beta": ""}
+           "beta-ubuntu26": "beta"}
+SUFFIX = {"ubuntu24": "-ubuntu24", "ubuntu24-patched": "-patched", "ubuntu26": "", "beta-ubuntu26": ""}
 VERSION_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:-aon\.(\d+))?(-patched|-ubuntu24|-ubuntu26)?$")
 
 

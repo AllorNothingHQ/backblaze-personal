@@ -14,7 +14,7 @@ temporary tree, and the update checks take their fetchers as arguments.
 
 Run:  python3 tests/test-container.py
 """
-import io, json, os, shlex, stat, subprocess, sys, tempfile
+import io, json, os, re, shlex, stat, subprocess, sys, tempfile
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -263,6 +263,15 @@ img = U.check_image({"variant": "ubuntu26", "version": "v10.2.2-aon.1-ubuntu26",
 ok(img["update"] is True and img["latest"] == "v10.2.2-aon.2", "an old -ubuntu26 tag is offered the plain version tag the 26.04 build now uses")
 img = U.check_image({"variant": "ubuntu24", "version": "v10.2.2-aon.2-ubuntu24", "built": "x"}, fetch=lambda u: tags)
 ok(img["update"] is True and img["latest"] == "v10.2.3-aon.1-ubuntu24", "the 24.04 build only sees -ubuntu24 tags")
+# The variant as Dockerfile.beta really stamps it, so the two cannot drift apart again.
+stamped = re.search(r'"\$\{BUILD_NUMBER\}" "([^"]+)"', open(os.path.join(ROOT, "Dockerfile.beta"), encoding="utf-8").read())
+beta = {"variant": stamped.group(1) if stamped else "", "version": "beta", "built": "2026-10-01T00:00:00Z"}
+asked = []
+img = U.check_image(beta, fetch=lambda u: asked.append(u) or {"last_updated": "2026-10-05T12:00:00.000000Z"})
+ok(img["update"] is True and img["channel"] == "beta" and asked and asked[0].endswith("/tags/beta"),
+   "the variant Dockerfile.beta stamps is compared with the published :beta tag")
+img = U.check_image(dict(beta, version="v10.2.2-aon.1"), fetch=lambda u: tags)
+ok(img["update"] is True, "and a beta build that carries a version tag is compared without an error")
 
 w = U.check_wine(running=("11.0", False), fetch_stable=lambda: "11.0.1")
 ok(w["update"] is True and w["flavour"] == "winehq", "WineHQ's stable moving on is an update for the stable image")
