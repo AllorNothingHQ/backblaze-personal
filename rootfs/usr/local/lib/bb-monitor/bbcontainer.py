@@ -238,6 +238,34 @@ def normalise(row, value):
     return value
 
 
+# What an open page must not do for whoever finds it: give them a shell or the files, or
+# set a password that shuts the owner out.
+LOGIN_TO_TURN_ON = ("WEB_TERMINAL", "WEB_FILE_MANAGER")
+LOGIN_TO_CHANGE = ("WEB_AUTHENTICATION", "WEB_AUTHENTICATION_USERNAME", "WEB_AUTHENTICATION_PASSWORD",
+                   "VNC_PASSWORD")
+NO_LOGIN_HELP = ("Set these in the container's Docker template, or start the container once with "
+                 "BB_IGNORE_UI_SETTINGS=1 and set them here")
+
+
+def _login_guard(stored, new, docker, ap):
+    """ValueError when `new` holds a change that needs a web login and none is running. The
+    login that counts is the running one: a saved one protects nothing until the restart.
+    A start with BB_IGNORE_UI_SETTINGS=1 is exempt. Only someone who controls the container
+    can set that, and it is the way back in for an owner who is locked out."""
+    if ap and ap.get("ignored"):
+        return
+    run = ap["vars"].get("WEB_AUTHENTICATION", {}).get("value") if ap and "vars" in ap \
+        else os.environ.get("WEB_AUTHENTICATION")
+    if _truthy(run):
+        return
+    blocked = [v for v in LOGIN_TO_CHANGE if new.get(v) != stored.get(v)]
+    blocked += [v for v in LOGIN_TO_TURN_ON
+                if _truthy(new.get(v, docker[v])) and not _truthy(stored.get(v, docker[v]))]
+    if blocked:
+        raise ValueError("%s: not changed from this page while no web login is running. %s" % (
+            ", ".join(BY_VAR[v]["title"] for v in blocked), NO_LOGIN_HELP))
+
+
 def interlocks(values):
     """(errors, warnings) for the full set of effective values, {var: text}. Errors
     refuse a save; warnings are shown beside it."""
@@ -259,7 +287,9 @@ def interlocks(values):
         warnings.append("The terminal or file manager is on with no web login: anyone who can reach "
                         "this port can use it")
     if not _truthy(v("WEB_AUTHENTICATION")):
-        warnings.append("There is no web login, so anyone on your network can open this page")
+        warnings.append("There is no web login, so anyone on your network can open this page. Until one is "
+                        "running, this page does not change the login or the VNC password, or turn on the "
+                        "terminal or the file manager. " + NO_LOGIN_HELP)
     if v("APP_NICENESS").lstrip("-").isdigit() and int(v("APP_NICENESS")) < 0:
         warnings.append("A negative priority needs --cap-add=SYS_NICE on the container")
     if v("WEB_LOCALHOST_ONLY") in ("1",) and v("VNC_LOCALHOST_ONLY") in ("1",):
@@ -455,6 +485,7 @@ def save(changes, store_path=None):
                 env[var] = e["docker"]
             elif var in env and e.get("set") is not None and BY_VAR[var]["kind"] == "secret":
                 env[var] = "x" if e.get("set") else ""
+    _login_guard(stored, new, env, ap)
     env.update(new)
     errors, _ = interlocks(env)
     if errors:

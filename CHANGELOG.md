@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `:beta` image now gets update notices. Its build stamp says `beta-ubuntu26`, which the check did not know, so it
   reported "local or unlabelled build" and never announced a newer image.
 
+### Security
+
+- While no web login is running, the Container tab no longer changes the web login or the VNC password, or turns on the
+  terminal or the file manager. Anyone on the network could do that before. Set them in the container's template, or start
+  once with `BB_IGNORE_UI_SETTINGS=1`. With the login running, nothing changes.
+
 ## [10.2.2-aon.4] - 2026-12-31
 
 ### Added

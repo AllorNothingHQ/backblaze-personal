@@ -109,6 +109,7 @@ e, w = C.interlocks({"WEB_AUTHENTICATION": "1", "WEB_AUTHENTICATION_USERNAME": "
 ok(not e, "the insecure allowance satisfies the web login's transport rule")
 e, w = C.interlocks({"WEB_TERMINAL": "1"})
 ok(any("no web login" in x for x in w), "a terminal with no web login is called out")
+ok(any("BB_IGNORE_UI_SETTINGS" in x for x in w), "and the page says where the login can be set while there is none")
 e, w = C.interlocks({"APP_NICENESS": "-5"})
 ok(any("SYS_NICE" in x for x in w), "a negative niceness names the capability it needs")
 
@@ -216,8 +217,56 @@ ok(raises(C.save, {"WEB_AUTHENTICATION": "1"}, store_path=store),
    "turning the web login on without credentials is refused, so this page cannot lock itself out")
 ok(raises(C.save, {"DISPLAY_WIDTH": "902"}, store_path=store), "a width not divisible by 4 is refused")
 
-C.save({"WEB_AUTHENTICATION": "1", "WEB_AUTHENTICATION_USERNAME": "joe", "WEB_AUTHENTICATION_PASSWORD": "hunter22",
-        "SECURE_CONNECTION": "1"}, store_path=store)
+# With no web login, whoever reaches the port can post here. They must not be able to open
+# a shell or the file manager, or set a login or VNC password that shuts the owner out.
+LOGIN = {"WEB_AUTHENTICATION": "1", "WEB_AUTHENTICATION_USERNAME": "joe", "WEB_AUTHENTICATION_PASSWORD": "hunter22",
+         "SECURE_CONNECTION": "1"}
+
+
+def refused(changes, settings=None):
+    """Whether the save is refused for want of a web login (not for another reason), and wrote nothing."""
+    write_store(settings or {})
+    before = open(store, encoding="utf-8").read()
+    try:
+        C.save(changes, store_path=store)
+    except ValueError as exc:
+        return "while no web login is running" in str(exc) and open(store, encoding="utf-8").read() == before
+    return False
+
+
+def saves(changes, settings=None):
+    write_store(settings or {})
+    try:
+        C.save(changes, store_path=store)
+        return True
+    except ValueError as exc:
+        print("   save raised:", exc)
+        return False
+
+
+run_emit({"WEB_AUTHENTICATION": "0"}, {})
+for label, changes in (("the terminal", {"WEB_TERMINAL": "1"}), ("the file manager", {"WEB_FILE_MANAGER": "1"}),
+                       ("a VNC password", {"VNC_PASSWORD": "mine"}), ("a web login", LOGIN),
+                       ("a login password alone", {"WEB_AUTHENTICATION_PASSWORD": "mine"}),
+                       ("a login username alone", {"WEB_AUTHENTICATION_USERNAME": "me"}),
+                       ("a login together with the terminal", dict(LOGIN, WEB_TERMINAL="1"))):
+    ok(refused(changes), "with no web login running, %s is refused and nothing is written" % label)
+ok(refused({"WEB_AUTHENTICATION": "0"}), "nor can the login be stored as off, which would beat the template turning it on")
+ok(refused({"VNC_PASSWORD": None}, {"VNC_PASSWORD": "owner"}), "nor can the owner's VNC password be removed")
+ok(refused({"WEB_TERMINAL": "1"}, LOGIN), "a login that is saved but not running yet does not count")
+ok(saves({"TZ": "America/Denver", "DARK_MODE": "1", "VNC_PASSWORD": ""}), "every other setting still saves without a login")
+ok(saves({"WEB_TERMINAL": "0"}, {"WEB_TERMINAL": "1"}), "and the terminal can still be turned off")
+run_emit({"WEB_TERMINAL": "1"}, {"WEB_TERMINAL": "0"})
+ok(refused({"WEB_TERMINAL": None}, {"WEB_TERMINAL": "0"}), "following the container is refused when that would turn the terminal on")
+run_emit({}, LOGIN)
+ok(saves({"WEB_TERMINAL": "1", "VNC_PASSWORD": "mine", "WEB_AUTHENTICATION_PASSWORD": "new"}, LOGIN),
+   "with the web login running, all of them save")
+run_emit({"BB_IGNORE_UI_SETTINGS": "1"}, LOGIN)
+ok(saves({"WEB_AUTHENTICATION_PASSWORD": "fixed"}, LOGIN),
+   "a start with BB_IGNORE_UI_SETTINGS=1 lets the owner fix a login they are locked out of")
+run_emit({"BB_IGNORE_UI_SETTINGS": "1"}, {})
+
+C.save(LOGIN, store_path=store)
 S = C.state(store_path=store)
 dump = json.dumps(S)
 ok("hunter22" not in dump, "the state sent to the page never contains the password")
