@@ -213,8 +213,6 @@ ok(by["TZ"]["source"] == "container" and by["TZ"]["pending"] is False, "follow-t
 ok(raises(C.save, {"NOPE": "1"}, store_path=store), "an unknown setting name is refused")
 ok(raises(C.save, {"USER_ID": "0"}, store_path=store), "an invalid value is refused and nothing is written")
 ok(raises(C.save, {}, store_path=store), "an empty save is refused")
-ok(raises(C.save, {"WEB_AUTHENTICATION": "1"}, store_path=store),
-   "turning the web login on without credentials is refused, so this page cannot lock itself out")
 ok(raises(C.save, {"DISPLAY_WIDTH": "902"}, store_path=store), "a width not divisible by 4 is refused")
 
 # With no web login, whoever reaches the port can post here. They must not be able to open
@@ -266,6 +264,14 @@ ok(saves({"WEB_AUTHENTICATION_PASSWORD": "fixed"}, LOGIN),
    "a start with BB_IGNORE_UI_SETTINGS=1 lets the owner fix a login they are locked out of")
 run_emit({"BB_IGNORE_UI_SETTINGS": "1"}, {})
 
+write_store({})
+try:
+    C.save({"WEB_AUTHENTICATION": "1"}, store_path=store)
+    why = ""
+except ValueError as exc:
+    why = str(exc)
+ok("username and a password" in why,
+   "turning the web login on without credentials is refused, so this page cannot lock itself out")
 C.save(LOGIN, store_path=store)
 S = C.state(store_path=store)
 dump = json.dumps(S)
